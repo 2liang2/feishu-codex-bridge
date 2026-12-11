@@ -6,7 +6,7 @@ import re
 import string
 from collections.abc import Iterable, Iterator
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 
 from .codex import CodexClient, CodexError, ThreadPage, ThreadSummary
@@ -19,12 +19,26 @@ MAX_REPLY_CHARS = 4000
 MAX_PAGE = 100
 
 _MARKDOWN_PUNCTUATION = re.compile(f"[{re.escape(string.punctuation)}]")
+_PERMISSION_LABELS = {
+    "dangerFullAccess": "完全访问",
+    "danger-full-access": "完全访问",
+    ":danger-full-access": "完全访问",
+    "workspaceWrite": "工作区可写",
+    "workspace-write": "工作区可写",
+    ":workspace": "工作区可写",
+    "readOnly": "只读",
+    "read-only": "只读",
+    ":read-only": "只读",
+    "externalSandbox": "外部沙盒",
+    "external-sandbox": "外部沙盒",
+    "managed": "自定义沙盒",
+}
 _HELP_ROWS = (
-    ("/list [页码]", "查看最近会话和运行状态", "/list 2"),
+    ("/list [页码]", "查看运行状态、模型、思考强度和权限", "/list 2"),
     ("/history 序号 [页码]", "查看原会话对话", "/history 2 1"),
     ("/summary 序号", "概括最近对话的主要内容", "/summary 2"),
-    ("/send 序号 消息", "续聊或补充给正在运行的轮次", "/send 2 先检查测试"),
-    ("/new 消息", "新建会话并发送第一条消息", "/new 帮我检查测试"),
+    ("/send 序号 消息", "沿用会话设置续聊或补充当前轮次", "/send 2 先检查测试"),
+    ("/new 消息", "以完全访问权限创建会话并发送消息", "/new 帮我检查测试"),
     ("/stop 序号", "停止当前轮次", "/stop 2"),
     ("/help", "查看帮助", "/help"),
 )
@@ -88,12 +102,19 @@ def render_thread_table(result: ThreadPage, page: int, zone: tzinfo | None) -> s
     rows = []
     for number, thread in enumerate(result.threads, 1):
         project, updated = _thread_details(thread, zone)
+        permission = _PERMISSION_LABELS.get(thread.permission_mode, thread.permission_mode) or "—"
+        if thread.approval_policy:
+            permission += f" · {thread.approval_policy}"
         rows.append((
             str(number), session_status(thread), _markdown_cell(session_title(thread)),
             _markdown_cell(project), updated or "—",
+            _markdown_cell(_single_line(thread.model or "—", 64)),
+            _markdown_cell(_single_line(thread.reasoning_effort or "—", 24)),
+            _markdown_cell(_single_line(permission, 64)),
         ))
     if rows:
-        sections = [_markdown_table(("序号", "状态", "会话", "项目", "更新时间"), rows)]
+        headers = ("序号", "状态", "会话", "项目", "更新时间", "模型", "思考强度", "权限")
+        sections = [_markdown_table(headers, rows)]
     else:
         sections = ["这一页没有会话。"]
     if result.has_more and page < MAX_PAGE:
@@ -136,25 +157,29 @@ class Job:
     prompt: str | None = None
 
 
+@dataclass
+class _SendingTurn:
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class Bridge:
     def __init__(self, settings: Settings, state: State, feishu: FeishuClient, codex: CodexClient) -> None:
         self.settings = settings
         self.state = state
         self.feishu = feishu
         self.codex = codex
-        self.jobs: asyncio.Queue[Job] = asyncio.Queue(maxsize=8)
+        self._jobs: set[asyncio.Task[None]] = set()
+        self._sending: dict[str, _SendingTurn] = {}
 
     async def run(self) -> None:
-        listener = asyncio.create_task(self._listen())
-        worker = asyncio.create_task(self._work())
         try:
-            done, _ = await asyncio.wait((listener, worker), return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            await self._listen()
         finally:
-            listener.cancel()
-            worker.cancel()
-            await asyncio.gather(listener, worker, return_exceptions=True)
+            pending = tuple(self._jobs)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _listen(self) -> None:
         async with aclosing(self.feishu.events()) as messages:
@@ -192,7 +217,7 @@ class Bridge:
         if command == "/new":
             if not (prompt := rest.strip()):
                 raise UsageError("新建命令用法为 /new 消息。")
-            await self._enqueue(Job(message, None, "新会话", prompt), "已收到，等待创建新会话。")
+            self._start_job(Job(message, None, "新会话", prompt))
             return
         if command not in {"/history", "/summary", "/send", "/stop"}:
             raise UsageError("请输入 /help 查看可用命令。")
@@ -228,18 +253,17 @@ class Bridge:
             raise UsageError("摘要命令用法为 /summary 序号。")
         if command == "/send" and not tail:
             raise UsageError("发送命令用法为 /send 序号 消息。")
-        if command == "/send" and await self.codex.steer_if_running(thread_id, tail):
-            await self._confirm_steer(message, title)
-            return
-        operation = "续聊" if command == "/send" else "生成摘要"
-        job = Job(message, thread_id, title, tail if command == "/send" else None)
-        await self._enqueue(job, f"已收到，目标会话为「{title}」，等待{operation}。")
+        self._start_job(Job(message, thread_id, title, tail if command == "/send" else None))
 
-    async def _enqueue(self, job: Job, acknowledgement: str) -> None:
-        if self.jobs.full():
-            raise UsageError("还有任务在排队，请稍后重试。")
-        await self._send(job.message, acknowledgement, key_suffix="accepted")
-        self.jobs.put_nowait(job)
+    def _start_job(self, job: Job) -> None:
+        task = asyncio.create_task(self._run_job(job))
+        self._jobs.add(task)
+        task.add_done_callback(self._job_done)
+
+    def _job_done(self, task: asyncio.Task[None]) -> None:
+        self._jobs.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOG.error("A Feishu job failed unexpectedly.", exc_info=error)
 
     async def _publish_list(self, message: Message, page: int) -> None:
         result = await self.codex.list_threads(page, self.settings.page_size)
@@ -253,46 +277,81 @@ class Bridge:
         )
         self.state.save_list(message.sender_id, message.chat_id, entries)
 
-    async def _work(self) -> None:
-        while True:
-            job = await self.jobs.get()
-            try:
-                if job.thread_id is None:
-                    assert job.prompt is not None
-                    result = await self.codex.create(self.settings.new_thread_cwd, job.prompt)
-                    label = "Codex 回复"
-                    result += "\n\n发送 /list 即可查看会话序号。"
-                elif job.prompt is None:
-                    result = await self.codex.summarize(job.thread_id, self.settings.summary_turns)
-                    label = "会话摘要"
-                else:
-                    if await self.codex.steer_if_running(job.thread_id, job.prompt):
-                        await self._confirm_steer(job.message, job.title)
-                        continue
-                    result = await self.codex.send(job.thread_id, job.prompt)
-                    label = "Codex 回复"
-                await self._send_long(job.message, f"{job.title} · {label}\n\n{result}")
-            except CodexError as error:
-                await self._report_error(job.message, error, job.title)
-            except FeishuError:
-                LOG.warning("The Feishu task result could not be delivered.")
-            finally:
-                self.jobs.task_done()
+    async def _run_job(self, job: Job) -> None:
+        try:
+            if job.thread_id is None:
+                assert job.prompt is not None
+                await self._send(job.message, "已收到，正在创建新会话。", key_suffix="accepted")
+                result = await self.codex.create(self.settings.new_thread_cwd, job.prompt)
+                label = "Codex 回复"
+                result += "\n\n发送 /list 即可查看会话序号。"
+            elif job.prompt is None:
+                await self._send(job.message, f"已收到，正在为「{job.title}」生成摘要。", key_suffix="accepted")
+                result = await self.codex.summarize(job.thread_id, self.settings.summary_turns)
+                label = "会话摘要"
+            else:
+                result = await self._continue_thread(job)
+                if result is None:
+                    return
+                label = "Codex 回复"
+            await self._send_long(job.message, f"{job.title} · {label}\n\n{result}", quote_original=True)
+        except CodexError as error:
+            await self._report_error(job.message, error, job.title)
+        except FeishuError:
+            LOG.warning("The Feishu task result could not be delivered.")
 
-    async def _send(self, message: Message, text: str, *, key_suffix: str = "reply") -> None:
-        await self.feishu.send(message.chat_id, text, request_id=message.message_id, key_suffix=key_suffix)
+    async def _continue_thread(self, job: Job) -> str | None:
+        thread_id, prompt = job.thread_id, job.prompt
+        assert thread_id is not None and prompt is not None
+        while True:
+            previous = self._sending.get(thread_id)
+            if previous is not None:
+                await previous.started.wait()
+            if await self._steer(job, thread_id, prompt):
+                return None
+            if previous is not None:
+                # Let the original send finish unsubscribing before another resume.
+                await previous.finished.wait()
+                continue
+            if thread_id not in self._sending:
+                turn = self._sending[thread_id] = _SendingTurn()
+                break
+
+        try:
+            await self._send(job.message, f"已收到，正在续聊「{job.title}」。", key_suffix="accepted")
+            if await self._steer(job, thread_id, prompt):
+                return None
+            return await self.codex.send(thread_id, prompt, started=turn.started)
+        finally:
+            del self._sending[thread_id]
+            turn.started.set()
+            turn.finished.set()
+
+    async def _steer(self, job: Job, thread_id: str, prompt: str) -> bool:
+        if not await self.codex.steer_if_running(thread_id, prompt):
+            return False
+        await self._confirm_steer(job.message, job.title)
+        return True
+
+    async def _send(
+        self, message: Message, text: str, *, key_suffix: str = "reply", quote_original: bool = False,
+    ) -> None:
+        if quote_original:
+            await self.feishu.reply(message.message_id, text, key_suffix=key_suffix)
+        else:
+            await self.feishu.send(message.chat_id, text, request_id=message.message_id, key_suffix=key_suffix)
 
     async def _confirm_steer(self, message: Message, title: str) -> None:
         await self._send(message, f"{title} · 已补充到正在运行的轮次。", key_suffix="steered")
 
-    async def _send_long(self, message: Message, text: str) -> None:
+    async def _send_long(self, message: Message, text: str, *, quote_original: bool = False) -> None:
         for number, part in enumerate(_reply_parts(text), 1):
-            await self._send(message, part, key_suffix=f"part-{number}")
+            await self._send(message, part, key_suffix=f"part-{number}", quote_original=quote_original)
 
     async def _report_error(self, message: Message, error: Exception, title: str | None = None) -> None:
         detail = _single_line(str(error), 380) or "命令执行失败。"
         text = f"{title} · {detail}" if title else detail
         try:
-            await self._send(message, text, key_suffix="error")
+            await self._send(message, text, key_suffix="error", quote_original=title is not None)
         except FeishuError:
             LOG.warning("The Feishu error reply could not be delivered.")

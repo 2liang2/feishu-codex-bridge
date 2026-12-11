@@ -72,9 +72,11 @@ for line in sys.stdin:
         assert "appServer" in params["sourceKinds"]
         assert params["modelProviders"] == []
         if params.get("cursor") == "more":
-            result = {"data": [{"id": "original", "name": "项目会话", "cwd": "/work/demo", "updatedAt": 101}]}
+            result = {"data": [{"id": "original", "name": "项目会话", "cwd": "/work/demo", "updatedAt": 101,
+                                "path": os.environ.get("TEST_ROLLOUT")}]}
         else:
             result = {"data": [{"id": "other", "preview": "较新", "cwd": "/work/other",
+                                "model": "fixture-model", "reasoningEffort": "low",
                                 "status": {"type": "active", "activeFlags": ["waitingOnUserInput"]}}],
                       "nextCursor": "more"}
     elif method == "thread/turns/list":
@@ -128,25 +130,28 @@ for line in sys.stdin:
             assert new_thread is None
             assert params == {
                 "cwd": os.environ["TEST_NEW_CWD"], "ephemeral": False,
-                "sandbox": "workspace-write", "approvalPolicy": "on-request",
+                "sandbox": "danger-full-access", "approvalPolicy": "never",
             }
             new_thread = "created-thread"
             result = {"thread": {"id": new_thread, "ephemeral": False}}
     elif method == "thread/unsubscribe":
         assert params["threadId"] in ("temporary", resumed, new_thread)
+        if os.environ.get("TEST_EXPECT_INTERRUPT"):
+            assert not holding_turn, "bridge unsubscribed before interrupting the held turn"
         unsubscribed = True
         result = {}
     elif method == "turn/start":
         thread = params["threadId"]
         text = params["input"][0]["text"]
         if thread == "temporary":
-            assert resumed is None and params["sandboxPolicy"]["type"] == "readOnly"
+            assert resumed is None
+            assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+            assert params["approvalPolicy"] == "never"
             assert "较早任务" in text and "do not display this" not in text
             answer = "摘要"
         elif thread == new_thread:
             assert not first_turn_sent and resumed is None
-            assert params["sandboxPolicy"] == {"type": "workspaceWrite", "networkAccess": False}
-            assert params["approvalPolicy"] == "on-request"
+            assert set(params) == {"threadId", "input"}
             assert text == "在新会话开始"
             first_turn_sent = True
             if os.environ.get("TEST_NEW_FAILURE"):
@@ -154,8 +159,8 @@ for line in sys.stdin:
                 continue
             answer = "新会话的答案"
         else:
-            assert thread == resumed and params["sandboxPolicy"]["type"] == "workspaceWrite"
-            assert params["approvalPolicy"] == "on-request"
+            assert thread == resumed
+            assert set(params) == {"threadId", "input"}
             answer = "原会话的答案"
         emit(agent_message(thread, "old-turn", "应过滤的旧回复"))
         emit(agent_message(thread, "turn", "应过滤的进度", "commentary"))
@@ -201,10 +206,10 @@ for line in sys.stdin:
 
 
 class CodexTests(unittest.IsolatedAsyncioTestCase):
-    def client(self, **env: str) -> CodexClient:
+    def client(self, *, turn_timeout: float | None = 3, **env: str) -> CodexClient:
         return CodexClient(
             [sys.executable, "-u", "-c", FAKE_SERVER], env={**os.environ, **env},
-            request_timeout=3, turn_timeout=3,
+            request_timeout=3, turn_timeout=turn_timeout,
         )
 
     @unittest.skipUnless(unix_serve is not None and hasattr(socket, "AF_UNIX"), "requires websockets 15+ with Unix sockets")
@@ -228,8 +233,9 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(params["threadId"], thread["id"])
                     result = {"thread": thread}
                 elif method == "turn/start":
-                    self.assertEqual(params["threadId"], thread["id"])
-                    self.assertEqual(params["input"], [{"type": "text", "text": "从飞书继续"}])
+                    self.assertEqual(params, {
+                        "threadId": thread["id"], "input": [{"type": "text", "text": "从飞书继续"}],
+                    })
                     turn = {"id": "owned-turn", "status": "completed", "items": [
                         {"type": "agentMessage", "text": "已续接原会话", "phase": "final_answer"},
                     ]}
@@ -264,12 +270,43 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first.has_more)
         self.assertEqual(first.threads[0].status, "active")
         self.assertEqual(first.threads[0].active_flags, ("waitingOnUserInput",))
+        self.assertEqual((first.threads[0].model, first.threads[0].reasoning_effort), ("fixture-model", "low"))
+        self.assertIsNone(first.threads[0].permission_mode)
         self.assertEqual(second.threads[0].thread_id, "original")
         self.assertEqual(second.threads[0].project, "demo")
         self.assertEqual(second.threads[0].status, "notLoaded")
         self.assertFalse(second.has_more)
         self.assertEqual(past_end.threads, [])
         self.assertEqual(history.text, "你：较早任务\n\nCodex：最近结果")
+
+    async def test_list_prefers_owned_settings_and_rejects_mismatched_rollout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sessions" / "rollout-fixture.jsonl"
+            path.parent.mkdir()
+
+            def checkpoint(thread_id, profile, model):
+                return {"type": "event_msg", "payload": {
+                    "type": "thread_settings_applied", "thread_id": thread_id,
+                    "thread_settings": {"permission_profile": profile, "model": model,
+                                        "reasoning_effort": "high", "approval_policy": "never"},
+                }}
+
+            records = [
+                {"type": "session_meta", "payload": {"id": "original"}},
+                checkpoint("original", {"type": "disabled"}, "saved-model"),
+                {"type": "turn_context", "payload": {"sandbox_policy": {"type": "read-only"}}},
+                checkpoint("foreign", {"type": "external"}, "foreign-model"),
+            ]
+            path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            async with self.client(CODEX_HOME=directory, TEST_ROLLOUT=str(path)) as client:
+                listed = (await client.list_threads(2, 1)).threads[0]
+                self.assertEqual((listed.model, listed.reasoning_effort), ("saved-model", "high"))
+                self.assertEqual((listed.permission_mode, listed.approval_policy), ("dangerFullAccess", "never"))
+                records[0]["payload"]["id"] = "different-session"
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+                unmatched = (await client.list_threads(2, 1)).threads[0]
+                self.assertIsNone(unmatched.model)
+                self.assertIsNone(unmatched.permission_mode)
 
     async def test_original_turn_filters_unrelated_notifications_and_declines_approval(self):
         async with self.client(TEST_EXPECT_UNSUBSCRIBE="1") as client:
@@ -305,23 +342,25 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
                 await client.stop_if_running("changed")
 
     async def test_owned_turn_can_be_steered_and_interrupted_without_history_lookup(self):
-        async with self.client() as client:
-            request = asyncio.create_task(client.send("original", "hold this turn"))
-
-            async def wait_for_turn_id():
-                while not (turn := client._turns.get("original")) or turn.turn_id is None:
-                    await asyncio.sleep(0.01)
-
+        async with self.client(turn_timeout=None) as client:
+            started = asyncio.Event()
+            request = asyncio.create_task(client.send("original", "hold this turn", started=started))
             try:
-                await asyncio.wait_for(wait_for_turn_id(), timeout=3)
+                await asyncio.wait_for(started.wait(), timeout=3)
                 self.assertTrue(await client.steer_if_running("original", "补充内容"))
                 self.assertTrue(await client.stop_if_running("original"))
                 with self.assertRaisesRegex(CodexError, "本轮已停止"):
-                    await request
+                    await asyncio.wait_for(request, timeout=3)
             finally:
                 if not request.done():
                     request.cancel()
                     await asyncio.gather(request, return_exceptions=True)
+
+    async def test_configured_turn_timeout_interrupts_before_unsubscribe(self):
+        async with self.client(turn_timeout=0.05, TEST_EXPECT_INTERRUPT="1", TEST_EXPECT_UNSUBSCRIBE="1") as client:
+            with self.assertRaisesRegex(CodexError, "执行超时"):
+                await asyncio.wait_for(client.send("original", "hold this turn"), timeout=3)
+            await client.list_threads(1, 1)
 
     async def test_other_process_writer_error_explains_how_to_retry(self):
         async with self.client(TEST_WRITER_BUSY="1") as client:
@@ -335,7 +374,7 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response, "摘要")
 
-    async def test_create_starts_first_turn_in_new_persistent_thread(self):
+    async def test_create_starts_first_turn_in_new_full_access_thread(self):
         with tempfile.TemporaryDirectory(prefix="Codex project ") as directory:
             async with self.client(TEST_NEW_CWD=directory, TEST_EXPECT_UNSUBSCRIBE="1") as client:
                 response = await client.create(Path(directory), "在新会话开始")

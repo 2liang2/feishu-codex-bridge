@@ -51,6 +51,10 @@ class ThreadSummary:
     updated_at: int
     status: str = "notLoaded"
     active_flags: tuple[str, ...] = ()
+    model: str | None = None
+    reasoning_effort: str | None = None
+    permission_mode: str | None = None
+    approval_policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,7 @@ _STARTUP_TIMEOUT = 20
 _MAX_FRAME_BYTES = 16 * 1024 * 1024
 _MAX_ROLLOUT_BYTES = 32 * 1024 * 1024
 _MAX_ROLLOUT_META_BYTES = 2 * 1024 * 1024
+_MAX_SETTINGS_TAIL_BYTES = 2 * 1024 * 1024
 _INTERNAL_USER_PREFIXES = (
     "# AGENTS.md instructions", "<environment_context", "<permissions instructions",
     "<turn_aborted", "<subagent_notification", "<collaboration_mode", "<project_context",
@@ -149,7 +154,9 @@ class _RolloutTurn:
         return "\n\n".join(f"{role}：{text}" for role, text in (self.items or self.legacy or self.responses))
 
 
-def _read_rollout_events(path: Path, home: Path, thread_id: str) -> tuple[list[bytes], bool]:
+def _read_rollout_events(
+    path: Path, home: Path, thread_id: str, *, max_bytes: int = _MAX_ROLLOUT_BYTES,
+) -> tuple[list[bytes], bool]:
     resolved = path.resolve(strict=True)
     roots = ((home / "sessions").resolve(), (home / "archived_sessions").resolve())
     if not resolved.name.startswith("rollout-") or resolved.suffix != ".jsonl" or not any(
@@ -168,13 +175,104 @@ def _read_rollout_events(path: Path, home: Path, thread_id: str) -> tuple[list[b
         if record.get("type") != "session_meta" or (record.get("payload") or {}).get("id") != thread_id:
             raise ValueError("Rollout does not match requested thread")
         # Read a bounded snapshot and leave a partial line from an active writer alone.
-        offset = max(stream.tell(), snapshot.st_size - _MAX_ROLLOUT_BYTES)
+        offset = max(stream.tell(), snapshot.st_size - max_bytes)
         truncated = offset > stream.tell()
         if truncated:
             stream.seek(offset - 1)
         data = stream.read(max(0, snapshot.st_size - stream.tell()))
     lines = data.split(b"\n")[:-1]
     return (lines[1:] if truncated else lines), truncated
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _label(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
+def _permission_mode(settings: dict[str, Any]) -> str | None:
+    named = _mapping(settings.get("activePermissionProfile") or settings.get("active_permission_profile"))
+    if name := _label(named.get("id")):
+        return name
+
+    sandbox = settings.get("sandboxPolicy") or settings.get("sandbox_policy") or settings.get("sandbox")
+    if mode := _label(_mapping(sandbox).get("type") or sandbox):
+        return mode
+
+    profile = _mapping(settings.get("permissionProfile") or settings.get("permission_profile"))
+    if profile.get("type") == "disabled":
+        return "dangerFullAccess"
+    if profile.get("type") == "external":
+        return "externalSandbox"
+    if profile.get("type") != "managed":
+        return None
+
+    # Unnamed profiles can be custom. Identify only the common filesystem modes.
+    filesystem = _mapping(profile.get("file_system") or profile.get("fileSystem"))
+    entries = filesystem.get("entries")
+    if filesystem.get("type") != "restricted" or not isinstance(entries, list):
+        return "managed"
+    entries = [_mapping(entry) for entry in entries]
+    writable = [_mapping(entry.get("path")) for entry in entries if entry.get("access") == "write"]
+    if not writable and all(entry.get("access") in ("read", "deny", "none") for entry in entries):
+        return "readOnly"
+    cwd = _label(settings.get("cwd"))
+    for path in writable:
+        special = _mapping(path.get("value"))
+        if (cwd and path.get("path") == cwd) or (
+            special.get("type") in ("project_roots", "workspace_roots") and not special.get("subpath")
+        ):
+            return "workspaceWrite"
+    return "managed"
+
+
+@dataclass(frozen=True)
+class _ThreadSettings:
+    model: str | None = None
+    reasoning_effort: str | None = None
+    permission_mode: str | None = None
+    approval_policy: str | None = None
+
+    @classmethod
+    def from_record(cls, item: dict[str, Any]) -> _ThreadSettings:
+        approval = item.get("approvalPolicy") or item.get("approval_policy")
+        return cls(
+            model=_label(item.get("model")),
+            reasoning_effort=_label(item.get("reasoningEffort") or item.get("reasoning_effort") or item.get("effort")),
+            permission_mode=_permission_mode(item),
+            approval_policy="granular" if "granular" in _mapping(approval) else _label(approval),
+        )
+
+
+def _rollout_settings(path: Path, home: Path, thread_id: str, *, allow_legacy: bool) -> _ThreadSettings:
+    lines, _ = _read_rollout_events(path, home, thread_id, max_bytes=_MAX_SETTINGS_TAIL_BYTES)
+    latest_legacy: dict[str, Any] | None = None
+    for line in reversed(lines):
+        if b'"thread_settings_applied"' not in line and b'"turn_context"' not in line:
+            continue
+        try:
+            record = _mapping(json.loads(line))
+        except (ValueError, UnicodeError):
+            continue
+        payload = _mapping(record.get("payload"))
+        if record.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied":
+            owner = payload.get("thread_id")
+            settings = _mapping(payload.get("thread_settings"))
+            if owner == thread_id and settings:
+                return _ThreadSettings.from_record(settings)
+            if owner is not None and owner != thread_id:
+                # Forked histories can contain older settings from another thread.
+                allow_legacy = False
+                latest_legacy = None
+            elif allow_legacy and latest_legacy is None and settings:
+                latest_legacy = settings
+        elif record.get("type") == "turn_context" and allow_legacy and latest_legacy is None:
+            latest_legacy = payload
+    return _ThreadSettings.from_record(latest_legacy or {})
 
 
 def _message_text(content: Any) -> str:
@@ -270,7 +368,7 @@ class CodexClient:
         env: Mapping[str, str] | None = None,
         socket_path: Path | None = None,
         request_timeout: float = _STARTUP_TIMEOUT,
-        turn_timeout: float = 900,
+        turn_timeout: float | None = None,
     ):
         self.command = tuple(command)
         self.env = None if env is None else dict(env)
@@ -522,7 +620,8 @@ class CodexClient:
             page, page_size,
         )
         threads = []
-        for item in records:
+        settings = await asyncio.gather(*(self._list_settings(item) for item in records))
+        for item, metadata in zip(records, settings):
             cwd = item.get("cwd") or ""
             path = PureWindowsPath(cwd) if "\\" in cwd else PurePosixPath(cwd)
             status = item.get("status") or {}
@@ -533,8 +632,41 @@ class CodexClient:
                 updated_at=item.get("updatedAt") or 0,
                 status=status.get("type", "notLoaded"),
                 active_flags=tuple(flag for flag in (status.get("activeFlags") or []) if isinstance(flag, str)),
+                model=metadata.model,
+                reasoning_effort=metadata.reasoning_effort,
+                permission_mode=metadata.permission_mode,
+                approval_policy=metadata.approval_policy,
             ))
         return ThreadPage(threads, has_more)
+
+    def _codex_home(self) -> Path:
+        env = os.environ if self.env is None else self.env
+        return Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+
+    async def _list_settings(self, item: dict[str, Any]) -> _ThreadSettings:
+        metadata = _ThreadSettings.from_record(item)
+        if all((metadata.model, metadata.reasoning_effort, metadata.permission_mode, metadata.approval_policy)):
+            return metadata
+
+        path = item.get("path")
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            return metadata
+        allow_legacy = not any(item.get(key) for key in ("forkedFromId", "parentThreadId", "attachedToThreadId"))
+        try:
+            saved = await asyncio.to_thread(
+                _rollout_settings, Path(path), self._codex_home(), item["id"], allow_legacy=allow_legacy,
+            )
+        except (OSError, ValueError, TypeError, AttributeError):
+            return metadata
+        effort = metadata.reasoning_effort
+        if "reasoningEffort" not in item or metadata.model is None:
+            effort = effort or saved.reasoning_effort
+        return _ThreadSettings(
+            model=metadata.model or saved.model,
+            reasoning_effort=effort,
+            permission_mode=metadata.permission_mode or saved.permission_mode,
+            approval_policy=metadata.approval_policy or saved.approval_policy,
+        )
 
     async def _history(self, thread_id: str, page: int, page_size: int) -> tuple[str, bool]:
         response = await self._request("thread/read", {"threadId": thread_id})
@@ -564,10 +696,8 @@ class CodexClient:
                 return native_page
 
         if isinstance(path, str) and Path(path).is_absolute():
-            env = os.environ if self.env is None else self.env
-            home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
             try:
-                return await asyncio.to_thread(_rollout_history, Path(path), home, thread_id, page, page_size)
+                return await asyncio.to_thread(_rollout_history, Path(path), self._codex_home(), thread_id, page, page_size)
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         if native_error is not None:
@@ -646,7 +776,7 @@ class CodexClient:
             raise
         return True
 
-    async def send(self, thread_id: str, prompt: str) -> str:
+    async def send(self, thread_id: str, prompt: str, *, started: asyncio.Event | None = None) -> str:
         if thread_id in self._turns:
             raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
         response = await self._request("thread/read", {"threadId": thread_id})
@@ -667,7 +797,7 @@ class CodexClient:
         try:
             if (thread.get("status") or {}).get("type") == "active":
                 raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
-            return await self._run_turn(thread_id, prompt, {"type": "workspaceWrite", "networkAccess": False}, "on-request")
+            return await self._run_turn(thread_id, prompt, started=started)
         finally:
             await self._unsubscribe(thread_id)
 
@@ -675,15 +805,15 @@ class CodexClient:
         started = await self._request("thread/start", {
             "cwd": str(cwd),
             "ephemeral": False,
-            "sandbox": "workspace-write",
-            "approvalPolicy": "on-request",
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never",
         })
         thread = started.get("thread") or {}
         thread_id = thread.get("id")
         if not isinstance(thread_id, str) or not thread_id.strip() or thread.get("ephemeral") is not False:
             raise CodexError("Codex 未能创建新的持久会话。")
         try:
-            return await self._run_turn(thread_id, prompt, {"type": "workspaceWrite", "networkAccess": False}, "on-request")
+            return await self._run_turn(thread_id, prompt)
         finally:
             await self._unsubscribe(thread_id)
 
@@ -712,7 +842,10 @@ class CodexClient:
             raise CodexError("Codex 未能创建独立的临时摘要会话。")
         try:
             prompt = "会话摘录（JSON 字符串）：\n" + json.dumps(transcript, ensure_ascii=False)
-            return await self._run_turn(temporary_id, prompt, {"type": "readOnly", "networkAccess": False}, "never")
+            return await self._run_turn(
+                temporary_id, prompt, sandbox_policy={"type": "readOnly", "networkAccess": False},
+                approval_policy="never",
+            )
         finally:
             await self._unsubscribe(temporary_id)
 
@@ -721,22 +854,27 @@ class CodexClient:
             await self._request_connected("thread/unsubscribe", {"threadId": thread_id}, timeout=5)
 
     async def _run_turn(
-        self, thread_id: str, prompt: str, sandbox_policy: dict[str, Any], approval_policy: str
+        self, thread_id: str, prompt: str, *,
+        started: asyncio.Event | None = None,
+        sandbox_policy: dict[str, Any] | None = None,
+        approval_policy: str | None = None,
     ) -> str:
         if thread_id in self._turns:
             raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
+        params: dict[str, Any] = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        if sandbox_policy is not None:
+            params["sandboxPolicy"] = sandbox_policy
+        if approval_policy is not None:
+            params["approvalPolicy"] = approval_policy
         turn = _Turn(asyncio.get_running_loop().create_future())
         self._turns[thread_id] = turn
         try:
-            result = await self._request("turn/start", {
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": prompt}],
-                "sandboxPolicy": sandbox_policy,
-                "approvalPolicy": approval_policy,
-            })
+            result = await self._request("turn/start", params)
             turn.turn_id = (result.get("turn") or {}).get("id")
             if not turn.turn_id:
                 raise CodexError("Codex 没有返回本轮请求的标识。请先查看原会话再决定是否重试。")
+            if started is not None:
+                started.set()
             for method, params, request_id in turn.early_events.get(turn.turn_id, []):
                 await self._dispatch_turn(turn, method, params, request_id)
             turn.early_events.clear()

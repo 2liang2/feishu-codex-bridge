@@ -29,7 +29,7 @@ class Settings:
     history_page_size: int
     summary_turns: int
     request_timeout: float
-    turn_timeout: float
+    turn_timeout: float | None
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -66,8 +66,7 @@ def load_settings(path: Path) -> Settings:
             raise ConfigError(f"{key} 必须是 1 到 {maximum} 之间的整数。")
         return value
 
-    def timeout(key: str, default: float) -> float:
-        value = data.get(key, default)
+    def timeout(key: str, value: object) -> float:
         if type(value) not in (int, float) or not 1 <= value <= 86400:
             raise ConfigError(f"{key} 必须是 1 到 86400 之间的秒数。")
         return float(value)
@@ -103,6 +102,7 @@ def load_settings(path: Path) -> Settings:
     new_thread_cwd = local_path(string("new_thread_cwd") or ".")
     if not new_thread_cwd.is_dir():
         raise ConfigError(f"new_thread_cwd 指向的目录不存在：{new_thread_cwd}")
+    turn_timeout = data.get("turn_timeout")
     return Settings(
         owner_open_id=owner,
         chat_id=chat,
@@ -119,6 +119,6 @@ def load_settings(path: Path) -> Settings:
         page_size=bounded_int("page_size", 10, 20),
         history_page_size=bounded_int("history_page_size", 5, 20),
         summary_turns=bounded_int("summary_turns", 20, 50),
-        request_timeout=timeout("request_timeout", 20),
-        turn_timeout=timeout("turn_timeout", 900),
+        request_timeout=timeout("request_timeout", data.get("request_timeout", 20)),
+        turn_timeout=None if turn_timeout is None else timeout("turn_timeout", turn_timeout),
     )

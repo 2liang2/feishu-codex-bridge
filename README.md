@@ -6,21 +6,25 @@
 
 | 命令 | 行为 |
 | --- | --- |
-| `/list` 或 `/list 2` | 按最近更新时间列出会话，显示序号、标题、项目、更新时间和状态，例如「运行中」「等待审批」「等待输入」「空闲」「未加载」。 |
+| `/list` 或 `/list 2` | 按最近更新时间列出会话，显示序号、状态、标题、项目、更新时间、模型、思考强度和权限。 |
 | `/history 2` 或 `/history 2 3` | 查看第 2 个会话的用户与助手消息。第二个数字是历史页码，第 1 页为最新一页。 |
 | `/summary 2` | 概括第 2 个会话最近对话的主要内容。 |
 | `/send 2 先检查测试` | 给第 2 个会话发消息。有活跃轮次时补充到当前轮，否则开启下一轮。 |
-| `/stop 2` | 中断第 2 个会话的当前轮次，保留会话和已有历史。 |
+| `/stop 2` | 仅中断第 2 个会话的当前轮次，保留会话和已有历史。 |
 | `/new 帮我检查测试` | 在 `new_thread_cwd` 指定的目录创建会话并发送第一条消息。 |
 | `/help` | 查看命令和示例。 |
 
-桥接器处理指定账号的文字私聊，以独立消息发回结果。序号以机器人最后一次成功发出的 `/list` 为准。每页从 1 重新编号，命令被接收后会固定目标会话。会话列表和历史均支持第 1 至 100 页。
+桥接器处理指定账号的文字私聊。经 `/new`、`/send` 或 `/summary` 启动的任务会先发回执，执行结束后引用触发任务的原消息回复结果。序号以机器人最后一次成功发出的 `/list` 为准。每页从 1 重新编号，命令被接收后会固定目标会话。会话列表和历史均支持第 1 至 100 页。
 
-飞书里的 `/list` 和 `/help` 使用富文本表格。[飞书富文本消息格式](https://open.feishu.cn/document/server-docs/im-v1/message-content-description/create_json?lang=zh-CN)
+飞书里的 `/list` 和 `/help` 使用富文本表格。`/list` 的权限列也显示审批策略。App Server 缺少的权限信息可从最近保存的本机会话记录补充，读不到的设置以 `—` 显示。[飞书富文本消息格式](https://open.feishu.cn/document/server-docs/im-v1/message-content-description/create_json?lang=zh-CN)
 
-`/summary` 默认读取最近 20 轮的用户和 Codex 文字，最多取末尾 24,000 个字符。它使用 App Server 的默认模型，在临时只读会话中直接概括主要内容。临时会话不会进入 `codex resume`，摘要可从飞书聊天记录找回。[Codex 临时会话说明](https://learn.chatgpt.com/docs/environments/network-file-systems)
+`/send` 沿用目标会话的模型、思考强度、沙盒和审批策略。已加载的会话使用当前设置，未加载的会话使用 App Server 恢复后的设置。`/new` 使用 App Server 配置的默认模型和思考强度，以完全访问（`danger-full-access`）权限和 `never` 审批策略启动新会话。`never` 关闭 Codex 命令审批提示，外部服务和连接器仍按各自的授权规则处理。[Codex 沙盒与审批](https://learn.chatgpt.com/docs/agent-approvals-security#run-without-approval-prompts)
 
-补充指令和停止当前轮次可在长任务运行期间处理。桌面端发起的轮次在桌面端显示最终结果，飞书会确认补充或中断请求的处理情况。要在飞书实时查看并操作桌面端正在运行的任务，请使用下文的共享 App Server 模式。
+`/summary` 默认读取最近 20 轮的用户和 Codex 文字，最多取末尾 24,000 个字符。它使用 App Server 的默认模型，在独立的临时只读会话中直接概括主要内容。临时会话不会进入 `codex resume`，摘要可从飞书聊天记录找回。[Codex 临时会话说明](https://learn.chatgpt.com/docs/environments/network-file-systems)
+
+不同会话可以并行执行。一个会话正在运行时，`/new` 可以开始新会话，发给另一个空闲会话的 `/send` 也可以开启新一轮。结果在各自完成后引用原命令返回。同一个会话运行期间，`/send` 把文字补充给当前轮次，`/stop` 中断当前轮次。
+
+桌面端发起的轮次在桌面端显示最终结果，飞书会确认补充或中断请求的处理情况。要在飞书实时查看并操作桌面端正在运行的任务，请使用下文的共享 App Server 模式。
 
 ## 快速开始
 
@@ -90,7 +94,8 @@ python3 -m feishu_codex_bridge --config config.json run
 | `timezone` | 可选。默认使用本机时区，也可填写本机支持的 IANA 时区，例如 `Asia/Shanghai`。 |
 | `page_size`、`history_page_size` | 每页会话和历史轮次数量，均可设为 1 至 20，默认分别为 10 和 5。 |
 | `summary_turns` | 生成摘要时读取的最近轮次，可设为 1 至 50，默认 20。最多取末尾 24,000 个字符。 |
-| `request_timeout`、`turn_timeout` | 单次 RPC 与执行一轮对话的超时秒数，默认分别为 20 和 900。 |
+| `request_timeout` | 单次 Codex RPC 的超时秒数，默认 20。 |
+| `turn_timeout` | 一轮任务的执行时限，单位为秒。省略或设置为 `null` 时等待该轮完成，填写正数可设上限。 |
 
 ## 后台运行与排查
 
@@ -100,7 +105,7 @@ python3 -m feishu_codex_bridge --config config.json run
 - **找不到会话或看不到桌面端的运行状态**。先在终端运行 `list`，再核对运行账号、`codex_home` 和 `codex_socket`。
 - **`/send` 提示会话被另一个 Codex 进程占用**。优先让两个客户端连接同一个 App Server。也可结束原客户端中的当前任务并退出会话，等该 App Server 释放会话后重试。[会话回收机制](https://learn.chatgpt.com/docs/app-server#unsubscribe-from-a-loaded-thread)
 
-桥接器按飞书消息 ID 去重，长任务按顺序执行。由飞书开启的轮次使用 `workspace-write` 沙盒。服务若在执行中退出，可用 `/history` 检查原会话的进度再重试。历史接口不可用时，桥接器会尝试读取同一会话的本地记录。
+桥接器按飞书消息 ID 去重。消息监听与任务执行相互独立，长任务运行期间可以继续用 `/list` 查看状态。桥接器会拒绝它收到的交互式审批请求，需要手动审批的操作可以在 Codex 客户端发起。服务若在执行中退出，可用 `/history` 检查原会话的进度再重试。历史接口不可用时，桥接器会尝试读取同一会话的本地记录。
 
 ## 换机器与发布
 

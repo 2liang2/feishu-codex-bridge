@@ -81,6 +81,34 @@ class FeishuClientTests(unittest.IsolatedAsyncioTestCase):
                 await client.send("oc_sample", "text", request_id="oc_sample")
         request.assert_not_called()
 
+    async def test_reply_quotes_original_message_in_chat_with_distinct_part_keys(self):
+        client = FeishuClient("lark-cli")
+        with patch.object(client, "_request", new_callable=AsyncMock) as request:
+            await client.reply("om_sample", "第一行\n  第二行", key_suffix="part-1")
+            await client.reply("om_sample", "首段重试", key_suffix="part-1")
+            await client.reply("om_sample", "第二段", key_suffix="part-2")
+            await client.send("oc_sample", "独立消息", request_id="om_sample", key_suffix="part-1")
+        first, retry, second, independent = request.await_args_list
+        self.assertEqual(first.args[:8], (
+            "im", "+messages-reply", "--as", "bot", "--message-id", "om_sample", "--text", "-",
+        ))
+        self.assertEqual(first.kwargs["stdin"], "第一行\n  第二行".encode("utf-8"))
+        self.assertNotIn("--reply-in-thread", first.args)
+        self.assertNotIn("--chat-id", first.args)
+        key_position = first.args.index("--idempotency-key") + 1
+        self.assertEqual(first.args[key_position], retry.args[key_position])
+        self.assertNotEqual(first.args[key_position], second.args[key_position])
+        self.assertNotEqual(first.args[key_position], independent.args[key_position])
+
+    async def test_reply_rejects_invalid_message_id_or_blank_text(self):
+        client = FeishuClient("lark-cli")
+        with patch.object(client, "_request", new_callable=AsyncMock) as request:
+            with self.assertRaises(FeishuError):
+                await client.reply("oc_sample", "结果")
+            with self.assertRaises(FeishuError):
+                await client.reply("om_sample", " \n")
+        request.assert_not_called()
+
     async def test_send_post_preserves_markdown_and_sends_an_independent_message(self):
         client = FeishuClient("lark-cli")
         markdown = "| 项目 | 状态 |\n| --- | --- |\n| A\\|B | 空闲 |"

@@ -62,6 +62,19 @@ def _json_object(data: str | bytes) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _text_payload(text: str) -> bytes:
+    if not text.strip():
+        raise FeishuError("无法发送空白回复。")
+    if len(json.dumps({"text": text})) > _MAX_REPLY_BYTES:
+        raise FeishuError("飞书回复过长，请缩短内容后重试。")
+    return text.encode("utf-8")
+
+
+def _idempotency_key(destination: str, request_id: str, key_suffix: str) -> str:
+    key = f"{destination}\x00{request_id}\x00{key_suffix}".encode("utf-8")
+    return hashlib.sha256(key).hexdigest()[:40]
+
+
 def _parse_message(line: bytes) -> Message | None:
     payload = _json_object(line)
     if payload.get("type") == _EVENT_KEY:
@@ -188,11 +201,16 @@ class FeishuClient:
         return payload
 
     async def send(self, chat_id: str, text: str, *, request_id: str, key_suffix: str = "reply") -> None:
-        if not text.strip():
-            raise FeishuError("无法发送空白回复。")
-        if len(json.dumps({"text": text})) > _MAX_REPLY_BYTES:
-            raise FeishuError("飞书回复过长，请缩短内容后重试。")
-        await self._send_message(chat_id, request_id, key_suffix, ("--text", "-"), text.encode("utf-8"))
+        await self._send_message(chat_id, request_id, key_suffix, ("--text", "-"), _text_payload(text))
+
+    async def reply(self, message_id: str, text: str, *, key_suffix: str = "reply") -> None:
+        if not _valid_id(message_id, "om_"):
+            raise FeishuError("无效的飞书请求消息 ID。")
+        await self._request(
+            "im", "+messages-reply", "--as", "bot", "--message-id", message_id,
+            "--text", "-", "--idempotency-key", _idempotency_key("reply", message_id, key_suffix),
+            "--format", "json", operation="飞书消息回复", stdin=_text_payload(text),
+        )
 
     async def send_post(self, chat_id: str, title: str, markdown: str, *, request_id: str) -> None:
         post = {"zh_cn": {"title": title, "content": [[{"tag": "md", "text": markdown}]]}}
@@ -208,11 +226,10 @@ class FeishuClient:
             raise FeishuError("无法发送到无效的飞书会话 ID。")
         if not _valid_id(request_id, "om_"):
             raise FeishuError("无效的飞书请求消息 ID。")
-        key = f"{chat_id}\x00{request_id}\x00{key_suffix}".encode("utf-8")
-        digest = hashlib.sha256(key).hexdigest()
         await self._request(
             "im", "+messages-send", "--as", "bot", "--chat-id", chat_id,
-            *content_args, "--idempotency-key", digest[:40], "--format", "json",
+            *content_args, "--idempotency-key", _idempotency_key(chat_id, request_id, key_suffix),
+            "--format", "json",
             operation="飞书消息发送", stdin=content,
         )
 

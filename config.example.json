@@ -9,5 +9,5 @@
   "history_page_size": 5,
   "summary_turns": 20,
   "request_timeout": 20,
-  "turn_timeout": 900
+  "turn_timeout": null
 }
