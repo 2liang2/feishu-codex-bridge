@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feishu-codex-bridge"
+version = "0.1.0"
+description = "Manage existing Codex sessions from a private Feishu bot chat"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+shared = ["websockets>=15,<18"]
+
+[project.scripts]
+feishu-codex-bridge = "feishu_codex_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["feishu_codex_bridge*"]
