@@ -7,6 +7,8 @@ from datetime import tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+_MAX_FILE_THRESHOLD = 30_000
+
 
 class ConfigError(ValueError):
     pass
@@ -30,6 +32,10 @@ class Settings:
     summary_turns: int
     request_timeout: float
     turn_timeout: float | None
+    cards_enabled: bool = True
+    history_file_threshold: int = 1000
+    summary_file_threshold: int = 4000
+    reply_file_threshold: int = 4000
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -103,6 +109,9 @@ def load_settings(path: Path) -> Settings:
     if not new_thread_cwd.is_dir():
         raise ConfigError(f"new_thread_cwd 指向的目录不存在：{new_thread_cwd}")
     turn_timeout = data.get("turn_timeout")
+    cards_enabled = data.get("cards_enabled", True)
+    if type(cards_enabled) is not bool:
+        raise ConfigError("cards_enabled 必须为 true 或 false。")
     return Settings(
         owner_open_id=owner,
         chat_id=chat,
@@ -121,4 +130,14 @@ def load_settings(path: Path) -> Settings:
         summary_turns=bounded_int("summary_turns", 20, 50),
         request_timeout=timeout("request_timeout", data.get("request_timeout", 20)),
         turn_timeout=None if turn_timeout is None else timeout("turn_timeout", turn_timeout),
+        cards_enabled=cards_enabled,
+        history_file_threshold=bounded_int(
+            "history_file_threshold", Settings.history_file_threshold, _MAX_FILE_THRESHOLD,
+        ),
+        summary_file_threshold=bounded_int(
+            "summary_file_threshold", Settings.summary_file_threshold, _MAX_FILE_THRESHOLD,
+        ),
+        reply_file_threshold=bounded_int(
+            "reply_file_threshold", Settings.reply_file_threshold, _MAX_FILE_THRESHOLD,
+        ),
     )

@@ -1,6 +1,7 @@
 {
   "owner_open_id": "REPLACE_WITH_YOUR_OPEN_ID",
   "lark_cli": "lark-cli",
+  "cards_enabled": true,
   "codex": "codex",
   "codex_args": ["app-server", "--listen", "stdio://"],
   "new_thread_cwd": ".",
@@ -8,6 +9,9 @@
   "page_size": 10,
   "history_page_size": 5,
   "summary_turns": 20,
+  "history_file_threshold": 1000,
+  "summary_file_threshold": 4000,
+  "reply_file_threshold": 4000,
   "request_timeout": 20,
   "turn_timeout": null
 }

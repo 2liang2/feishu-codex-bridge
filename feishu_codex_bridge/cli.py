@@ -25,6 +25,19 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _configure_cards(feishu: FeishuClient, enabled: bool) -> None:
+    feishu.cards_enabled = False
+    feishu.cards_pending = False
+    if enabled:
+        try:
+            await feishu.doctor_cards()
+        except FeishuError as error:
+            feishu.cards_pending = True
+            logging.warning("卡片回调预检未通过，检查 card.action.trigger 的回调配置和应用发布状态。%s", error)
+        else:
+            feishu.cards_enabled = True
+
+
 async def _run(settings: Settings, command: str) -> None:
     codex = CodexClient(
         settings.codex_command,
@@ -39,6 +52,11 @@ async def _run(settings: Settings, command: str) -> None:
         if command == "doctor":
             await feishu.doctor()
             print("飞书：机器人事件预检通过。", flush=True)
+            await _configure_cards(feishu, settings.cards_enabled)
+            if feishu.cards_enabled:
+                print("飞书：卡片回调预检通过。请确认机器人有更新消息卡片的权限。", flush=True)
+            else:
+                print("飞书：使用文字和富文本模式，支持 /status。", flush=True)
             result = await codex.list_threads(1, 1)
             visible = "已找到本地会话" if result.threads else "列表为空"
             print(f"Codex：会话接口正常，{visible}。", flush=True)
@@ -49,7 +67,8 @@ async def _run(settings: Settings, command: str) -> None:
             return
 
         with State(settings.state_db) as state, state.running_instance():
-            logging.info("飞书监听已启动。按 Ctrl+C 停止。")
+            await _configure_cards(feishu, settings.cards_enabled)
+            logging.info("飞书监听已启动（%s）。按 Ctrl+C 停止。", "卡片" if feishu.cards_enabled else "文字")
             await Bridge(settings, state, feishu, codex).run()
 
 

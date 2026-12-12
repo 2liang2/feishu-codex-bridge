@@ -2,11 +2,33 @@
 
 import json
 import os
+import secrets
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import TracebackType
+
+
+@dataclass(frozen=True)
+class Target:
+    thread_id: str
+    title: str
+    turn_id: str | None = None
+    active: bool = False
+
+
+@dataclass(frozen=True)
+class CardBinding:
+    """Only server-side bindings decide what a button can operate on."""
+
+    kind: str
+    targets: tuple[Target, ...] = ()
+    page: int = 1
+    has_more: bool = False
+    revision: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
 class State:
@@ -25,12 +47,25 @@ class State:
                 CREATE TABLE IF NOT EXISTS processed_messages (
                     message_id TEXT PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS retry_targets (
+                    message_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS latest_lists (
                     owner_id TEXT NOT NULL,
                     chat_id TEXT NOT NULL,
                     entries_json TEXT NOT NULL,
                     PRIMARY KEY (owner_id, chat_id)
                 );
+                CREATE TABLE IF NOT EXISTS card_bindings (
+                    message_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    binding TEXT NOT NULL,
+                    current_list INTEGER NOT NULL,
+                    expires INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS card_expiry ON card_bindings(expires);
                 """
             )
         except BaseException:
@@ -62,6 +97,25 @@ class State:
             )
         return cursor.rowcount == 1
 
+    def release_unsubmitted(self, message_id: str, thread_id: str | None) -> None:
+        """Only a failed receipt before Codex submission permits redelivery."""
+        with self.db:
+            if thread_id is not None:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO retry_targets VALUES (?, ?)", (message_id, thread_id),
+                )
+            self.db.execute("DELETE FROM processed_messages WHERE message_id = ?", (message_id,))
+
+    def take_retry_target(self, message_id: str) -> str | None:
+        with self.db:
+            row = self.db.execute(
+                "SELECT thread_id FROM retry_targets WHERE message_id = ?", (message_id,),
+            ).fetchone()
+            if row is not None:
+                self.db.execute("DELETE FROM retry_targets WHERE message_id = ?", (message_id,))
+                return row[0]
+        return None
+
     @contextmanager
     def running_instance(self) -> Iterator[None]:
         # Keep this lock in a separate database so normal state writes can commit independently.
@@ -82,6 +136,10 @@ class State:
 
     def invalidate_list(self, owner_id: str, chat_id: str) -> None:
         with self.db:
+            self.db.execute(
+                "UPDATE card_bindings SET current_list = 0 WHERE owner_id = ? AND chat_id = ? AND current_list = 1",
+                (owner_id, chat_id),
+            )
             self.db.execute(
                 "DELETE FROM latest_lists WHERE owner_id = ? AND chat_id = ?",
                 (owner_id, chat_id),
@@ -109,3 +167,38 @@ class State:
             return None
         thread_id, title = entries[number - 1]
         return thread_id, title
+
+    def save_card(self, message_id: str, owner_id: str, chat_id: str, card: CardBinding) -> None:
+        now = int(time.time())
+        with self.db:
+            self.db.execute("DELETE FROM card_bindings WHERE expires <= ?", (now,))
+            self.db.execute(
+                """
+                INSERT INTO card_bindings (message_id, owner_id, chat_id, binding, current_list, expires)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    binding = excluded.binding, current_list = excluded.current_list
+                """,
+                (message_id, owner_id, chat_id, json.dumps(asdict(card), ensure_ascii=False),
+                 card.kind == "list", now + 14 * 86400),
+            )
+
+    def card(self, message_id: str, owner_id: str, chat_id: str) -> CardBinding | None:
+        row = self.db.execute(
+            "SELECT binding FROM card_bindings WHERE message_id=? AND owner_id=? AND chat_id=? AND expires>?",
+            (message_id, owner_id, chat_id, int(time.time())),
+        ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        data["targets"] = tuple(Target(**entry) for entry in data["targets"])
+        return CardBinding(**data)
+
+    def is_current_list(self, message_id: str) -> bool:
+        return bool(self.db.execute(
+            "SELECT 1 FROM card_bindings WHERE message_id=? AND current_list=1", (message_id,),
+        ).fetchone())
+
+    def forget_card(self, message_id: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM card_bindings WHERE message_id=?", (message_id,))

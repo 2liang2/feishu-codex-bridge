@@ -1,0 +1,194 @@
+"""Check the structure and controls sent to Feishu Card 2.0 clients."""
+
+import json
+import unittest
+from datetime import timezone
+from unittest.mock import patch
+
+from feishu_codex_bridge.cards import (
+    confirm_stop_card, history_card, list_card, notice_card, progress_card, progress_text, prompt_card, side_card,
+)
+from feishu_codex_bridge.codex import ThreadPage, ThreadSummary
+from feishu_codex_bridge.progress import Progress
+
+REVISION = "12345678abcdef90"
+
+
+def components(value, tag):
+    if isinstance(value, dict):
+        if value.get("tag") == tag:
+            yield value
+        for child in value.values():
+            yield from components(child, tag)
+    elif isinstance(value, list):
+        for child in value:
+            yield from components(child, tag)
+
+
+def actions(card):
+    return [
+        behavior["value"]
+        for button in components(card, "button")
+        for behavior in button.get("behaviors", [])
+        if behavior["type"] == "callback"
+    ]
+
+
+def content(card):
+    return "\n".join(block["content"] for block in components(card, "plain_text"))
+
+
+class CardTests(unittest.TestCase):
+    def test_list_targets_are_opaque_and_use_card_row_numbers(self):
+        page = ThreadPage([
+            ThreadSummary("thread-secret-a", "**项目** <at id=all>", "开发", 100, "active",
+                          ("waitingOnApproval",), "model-a", "high", "readOnly", "never"),
+            ThreadSummary("thread-secret-b", "项目二", "测试", 100, "idle"),
+        ], True)
+        card = list_card(page, 2, timezone.utc, REVISION, stoppable={1})
+        self.assertEqual(card["schema"], "2.0")
+        self.assertFalse(card["config"]["enable_forward"])
+        self.assertTrue(card["config"]["update_multi"])
+        self.assertNotIn("thread-secret", json.dumps(card))
+        self.assertFalse(list(components(card, "markdown")))
+        self.assertIn("**项目** <at id=all>", content(card))
+        self.assertIn("等待审批 · 开发 · 01-01 00:01", content(card))
+        self.assertIn("model-a · high · 只读 · never", content(card))
+        for value in actions(card):
+            self.assertEqual(value["revision"], REVISION)
+            self.assertLessEqual(value.keys(), {"revision", "action", "index"})
+        first = {v["action"] for v in actions(card) if v.get("index") == 1}
+        second = {v["action"] for v in actions(card) if v.get("index") == 2}
+        self.assertEqual(first, {"status", "send", "stop", "history", "summary", "side"})
+        self.assertEqual(second, first - {"stop", "status"})
+        self.assertEqual({v["action"] for v in actions(card) if "index" not in v}, {"prev", "next", "new", "refresh"})
+
+    def test_list_shows_side_for_every_row_and_progress_only_for_active_sessions(self):
+        statuses = ("idle", "active", "notLoaded", "active", "unknown")
+        rows = [ThreadSummary(str(i), status, "a", 0, status) for i, status in enumerate(statuses)]
+        card = list_card(ThreadPage(rows, True), 1, None, REVISION, stoppable={2})
+        for action, expected in (("side", [1, 2, 3, 4, 5]), ("status", [2, 4])):
+            self.assertEqual([v["index"] for v in actions(card) if v["action"] == action], expected)
+        sends = {
+            value["index"]: content(button)
+            for button in components(card, "button")
+            for value in actions(button) if value["action"] == "send"
+        }
+        self.assertEqual(sends, {1: "续聊", 2: "插话", 3: "续聊", 5: "续聊"})
+        for row in components(card, "column_set"):
+            self.assertLessEqual(len(row["columns"]), 4)
+
+    def test_stopping_and_supplementing_running_tasks_require_bound_turns(self):
+        rows = [ThreadSummary(key, key, "a", 0, "active") for key in ("a", "b")]
+        card = list_card(ThreadPage(rows, False), 1, None, REVISION, stoppable={2})
+        for action in ("stop", "send"):
+            self.assertEqual([item["index"] for item in actions(card) if item["action"] == action], [2])
+        unbound = list_card(ThreadPage(rows, False), 1, None, REVISION)
+        self.assertFalse({"send", "stop"} & {item["action"] for item in actions(unbound)})
+
+    def test_large_list_and_history_pagination(self):
+        long = "🚀" * 100
+        row = ThreadSummary("id", long, long, 0, "active", (), long, long, long, long)
+        page = ThreadPage([row] * 5, True)
+        card = list_card(page, 99, None, REVISION, stoppable=set(range(1, 6)))
+        self.assertLess(len(json.dumps(card, ensure_ascii=False).encode()), 30 * 1024)
+        card = list_card(page, 100, None, REVISION)
+        self.assertNotIn("next", [v["action"] for v in actions(card)])
+        self.assertIn("这一页没有会话", content(list_card(ThreadPage([], False), 1, None, REVISION)))
+        for page, more, expected in [(1, True, ["next"]), (2, True, ["prev", "next"]), (100, True, ["prev"])]:
+            card = history_card("会话", page, "你：测试\n\nCodex：<b>完成</b>", more, REVISION)
+            self.assertEqual([v["action"] for v in actions(card)], expected)
+            self.assertIn("你：测试\n\nCodex：<b>完成</b>", content(card))
+
+    @patch("feishu_codex_bridge.cards.time.time", return_value=4685)
+    def test_status_uses_same_visible_progress_in_text_and_card(self, _now):
+        p = Progress("thread-secret", "turn-secret", "active",
+                     plan=(("定位", "completed"), ("测试", "inProgress"), ("发布", "pending")),
+                     commentary="已修改代码", activity="正在运行测试", started_at=1000, updated_at=1100)
+        card = progress_card("项目", p, timezone.utc, REVISION)
+        for view in (content(card), progress_text("项目", p, timezone.utc)):
+            for field in ("已运行 1 时 1 分 25 秒", "更新于 01-01 00:18:20", "正在运行测试", "已修改代码",
+                          "✓  定位", "▶  测试", "○  发布"):
+                self.assertIn(field, view)
+        self.assertNotIn("secret", json.dumps(card))
+        self.assertIn("插话", content(card))
+        self.assertNotIn("补充", content(card))
+        self.assertEqual({v["action"] for v in actions(card)}, {"refresh", "history", "summary", "send", "stop", "side"})
+
+    def test_side_entry_on_progress_is_thread_scoped_and_fits_mobile(self):
+        for status in ("active", "waitingOnApproval", "idle", "notLoaded", "completed", "failed", "interrupted"):
+            with self.subTest(status=status):
+                progress = Progress("thread", "turn" if status == "active" else None, status)
+                card = progress_card("项目", progress, None, REVISION)
+                side = [value for value in actions(card) if value["action"] == "side"]
+                self.assertEqual(side, [{"action": "side", "revision": REVISION}])
+                self.assertIn("侧聊", content(card))
+                for row in components(card, "column_set"):
+                    self.assertLessEqual(len(row["columns"]), 3)
+
+    def test_side_question_form_declares_scope_and_keeps_standard_submit_protocol(self):
+        card = side_card("项目 A", REVISION)
+        for text in ("项目 A", "单次", "只读", "独立提问", "额外调用模型", "不会把问答写入原会话"):
+            self.assertIn(text, content(card))
+        form, = components(card, "form")
+        field, = components(form, "input")
+        self.assertEqual(field["name"], "prompt")
+        self.assertEqual(field["max_length"], 1000)
+        self.assertTrue(field["required"])
+        submit, = components(form, "button")
+        self.assertEqual(submit["name"], "submit_" + REVISION)
+        self.assertEqual(submit["form_action_type"], "submit")
+        self.assertNotIn("behaviors", submit)
+        self.assertEqual(actions(card), [{"action": "cancel", "revision": REVISION}])
+
+    def test_no_manufactured_progress_or_unsafe_stop(self):
+        starting = progress_card("项目", Progress("", None, "starting"), None, REVISION)
+        self.assertEqual(actions(starting), [])
+        unidentified = progress_card("项目", Progress("thread", None, "active"), None, REVISION)
+        self.assertFalse({"stop", "send"} & {v["action"] for v in actions(unidentified)})
+        self.assertNotIn("Codex 计划", content(unidentified))
+        self.assertNotIn("已运行", content(unidentified))
+        finished = Progress("thread", "turn", "interrupted", plan=(("任务", "inProgress"),),
+                            started_at=100, updated_at=125)
+        stopped = progress_card("项目", finished, timezone.utc, REVISION)
+        self.assertIn("用时 25 秒", content(stopped))
+        self.assertNotIn("▶", content(stopped))
+        self.assertNotIn("stop", [v["action"] for v in actions(stopped)])
+
+    def test_long_plan_preserves_current_step(self):
+        plan = tuple((f"第 {n} 步", "inProgress" if n == 20 else "pending") for n in range(30))
+        p = Progress("thread", "turn", "active", plan=plan, commentary="说明" * 3000)
+        view = progress_text("测试", p, None)
+        self.assertIn("▶  第 20 步", view)
+        self.assertNotIn("第 1 步", view)
+        self.assertLess(len(view), 4000)
+
+    def test_submit_has_form_name_and_cancel_is_separate(self):
+        for new in (True, False):
+            card = prompt_card("项目", REVISION, new=new)
+            form, = components(card, "form")
+            self.assertIn(form, card["body"]["elements"])
+            field, = components(form, "input")
+            self.assertEqual(field["name"], "prompt")
+            self.assertEqual(field["input_type"], "multiline_text")
+            self.assertTrue(field["required"])
+            submit, = components(form, "button")
+            self.assertNotIn("behaviors", submit)
+            self.assertEqual(submit["form_action_type"], "submit")
+            self.assertEqual(submit["name"], "submit_" + REVISION)
+            self.assertEqual(actions(card), [{"action": "cancel", "revision": REVISION}])
+            self.assertEqual("完全访问" in content(card), new)
+
+    def test_supplement_form_explains_strict_turn_binding(self):
+        card = prompt_card("项目", REVISION, supplement=True)
+        self.assertIn("仅向当前轮次插话，若已结束或切换则不发送。", content(card))
+        self.assertIn("发送插话", content(card))
+        self.assertIn("作为插话发送", content(prompt_card("项目", REVISION)))
+        self.assertNotIn("创建并发送", content(card))
+
+    def test_stop_confirmation_explicit_and_notices_are_inert(self):
+        confirm = confirm_stop_card("项目", REVISION)
+        self.assertEqual([v["action"] for v in actions(confirm)], ["cancel", "confirm_stop"])
+        self.assertEqual(confirm["header"]["template"], "red")
+        notice = notice_card("已结束", "结束")
+        self.assertEqual(actions(notice), [])

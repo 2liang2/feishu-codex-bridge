@@ -16,6 +16,7 @@ class FakeFeishu:
     def __init__(self):
         self.replies = []
         self.quoted_replies = []
+        self.quoted_files = []
         self.posts = []
         self.chat_ids = []
         self.fail_for = None
@@ -32,6 +33,12 @@ class FakeFeishu:
 
     async def reply(self, message_id, text, *, key_suffix="reply"):
         self.quoted_replies.append((message_id, text, key_suffix))
+
+    async def reply_markdown(self, message_id, text, *, key_suffix="reply"):
+        self.quoted_replies.append((message_id, text, key_suffix))
+
+    async def reply_markdown_file(self, message_id, filename, text, *, key_suffix="reply"):
+        self.quoted_files.append((message_id, filename, text, key_suffix))
 
 
 class FakeCodex:
@@ -178,10 +185,12 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.accept(self.message(2, "/new 执行失败"))
         await self.finish_jobs()
 
-        self.assertEqual(
-            [key for message_id, _, key in self.feishu.quoted_replies if message_id == "om_1"],
-            ["part-1", "part-2"],
-        )
+        (message_id, filename, content, _), = self.feishu.quoted_files
+        self.assertEqual(message_id, "om_1")
+        self.assertTrue(filename.endswith(".md"))
+        self.assertIn("字" * (MAX_REPLY_CHARS + 1), content)
+        self.assertIn("/list", content)
+        self.assertEqual(len(self.feishu.quoted_replies), 1)
         errors = [(text, key) for message_id, text, key in self.feishu.quoted_replies if message_id == "om_2"]
         self.assertEqual(errors, [("新会话 · 本轮失败", "error")])
         self.assertCountEqual(
@@ -248,7 +257,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.accept(self.message(3, "/send 1 优先检查测试"))
         await asyncio.wait_for(asyncio.gather(*(self.bridge._jobs - {original})), 2)
         self.assertEqual(self.codex.steer_calls, [("thread-a", "优先检查测试")])
-        self.assertIn("已补充到正在运行的轮次", self.feishu.replies[-1][1])
+        self.assertIn("已向当前轮次插话", self.feishu.replies[-1][1])
         await self.bridge.accept(self.message(5, "/list"))
         self.assertEqual(self.feishu.posts[-1][0], "om_5")
         await self.bridge.accept(self.message(4, "/stop 1"))
@@ -333,12 +342,205 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.codex.send_calls, [("thread-a", "第一轮"), ("thread-a", "下一轮")])
         self.assertCountEqual([message_id for message_id, _, _ in self.feishu.quoted_replies], ["om_2", "om_3"])
 
+    async def test_immediate_stop_cancels_waiting_sends_only_for_its_thread(self):
+        self.codex.threads.append(ThreadSummary("thread-b", "项目 B", "project-b", 0))
+        await self.bridge.accept(self.message(1, "/list"))
+        await self.bridge.accept(self.message(2, "/send 1 第一条"))
+        await self.bridge.accept(self.message(3, "/send 1 第二条"))
+        await self.bridge.accept(self.message(4, "/send 2 其他会话"))
+        await self.bridge.accept(self.message(5, "/stop 1"))
+        self.assertIn("已取消待启动", self.feishu.replies[-1][1])
+        await self.bridge.accept(self.message(6, "/send 1 新请求"))
+        await self.finish_jobs()
+        self.assertEqual(self.codex.send_calls, [("thread-b", "其他会话"), ("thread-a", "新请求")])
+        self.assertFalse(self.bridge._sending)
+
+    async def test_stop_while_receipt_is_pending(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        waiting, resume = asyncio.Event(), asyncio.Event()
+        send = self.feishu.send
+
+        async def slow_receipt(*args, **kwargs):
+            if kwargs["key_suffix"] == "accepted":
+                waiting.set()
+                await resume.wait()
+            await send(*args, **kwargs)
+
+        self.feishu.send = slow_receipt
+        await self.bridge.accept(self.message(2, "/send 1 开始任务"))
+        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.wait_for(self.bridge.accept(self.message(3, "/stop 1")), 2)
+        resume.set()
+        await self.finish_jobs()
+        self.assertFalse(self.codex.send_calls)
+
+    async def test_stop_during_turn_start_waits_for_id_and_cancels_followup(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        waiting, resume = asyncio.Event(), asyncio.Event()
+        self.codex.block_send = True
+        send = self.codex.send
+
+        async def slow_start(*args, **kwargs):
+            waiting.set()
+            await resume.wait()
+            return await send(*args, **kwargs)
+
+        self.codex.send = slow_start
+        await self.bridge.accept(self.message(2, "/send 1 起始请求"))
+        await asyncio.wait_for(waiting.wait(), 2)
+        await self.bridge.accept(self.message(3, "/send 1 后续请求"))
+        stop = asyncio.create_task(self.bridge.accept(self.message(4, "/stop 1")))
+        await asyncio.sleep(0)
+        self.assertFalse(stop.done())
+        resume.set()
+        await asyncio.wait_for(stop, 2)
+        await self.finish_jobs()
+        self.assertEqual(self.codex.stop_calls, ["thread-a"])
+        self.assertEqual(self.codex.send_calls, [("thread-a", "起始请求")])
+        self.assertFalse(self.codex.steer_calls)
+
+    async def test_delayed_first_lookup_cannot_reorder_sends_or_steers(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        checked, resume = asyncio.Event(), asyncio.Event()
+        self.codex.block_send = True
+        steer = self.codex.steer_if_running
+        attempts = []
+
+        async def delayed(thread_id, prompt):
+            attempts.append(prompt)
+            if len(attempts) == 1:
+                checked.set()
+                await resume.wait()
+            return await steer(thread_id, prompt)
+
+        self.codex.steer_if_running = delayed
+        await self.bridge.accept(self.message(2, "/send 1 第一条"))
+        original, = self.bridge._jobs
+        await asyncio.wait_for(checked.wait(), 2)
+        await self.bridge.accept(self.message(3, "/send 1 第二条"))
+        await self.bridge.accept(self.message(4, "/send 1 第三条"))
+        await asyncio.sleep(0)
+        self.assertEqual(attempts, ["第一条"])
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(*(self.bridge._jobs - {original})), 2)
+        self.assertEqual(self.codex.send_calls, [("thread-a", "第一条")])
+        self.assertEqual(self.codex.steer_calls, [("thread-a", "第二条"), ("thread-a", "第三条")])
+        await self.bridge.accept(self.message(5, "/stop 1"))
+        await self.finish_jobs()
+
+    async def test_receipt_retry_uses_same_key_and_executes_only_once(self):
+        request = self.message(1, "/new 新任务")
+        self.feishu.send = AsyncMock(side_effect=[FeishuError("timeout"), None])
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        first, second = self.feishu.send.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.kwargs["key_suffix"], "accepted")
+        self.assertEqual(len(self.codex.create_calls), 1)
+
+    async def test_exhausted_receipt_retry_permits_redelivery_before_submission(self):
+        request = self.message(1, "/new 新任务")
+        self.feishu.fail_for = request.message_id
+        with self.assertLogs("feishu_codex_bridge.bridge", level="WARNING"):
+            await self.bridge.accept(request)
+            await self.finish_jobs()
+        self.assertFalse(self.codex.create_calls)
+        self.feishu.fail_for = None
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        self.assertEqual(len(self.codex.create_calls), 1)
+
+    async def test_redelivery_after_list_change_cannot_retarget_send(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        request = self.message(2, "/send 1 只给项目 A")
+        self.feishu.fail_for = request.message_id
+        with self.assertLogs("feishu_codex_bridge.bridge", level="WARNING"):
+            await self.bridge.accept(request)
+            await self.finish_jobs()
+        self.feishu.fail_for = None
+        self.codex.threads = [ThreadSummary("thread-b", "项目 B", "project-b", 0)]
+        await self.bridge.accept(self.message(3, "/list"))
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        self.assertFalse(self.codex.send_calls)
+        self.assertIn("序号已变化", self.feishu.replies[-1][1])
+
+    async def test_failed_final_reply_never_replays_codex(self):
+        self.feishu.reply_markdown = AsyncMock(side_effect=FeishuError("timeout"))
+        self.feishu.reply = AsyncMock(side_effect=FeishuError("timeout"))
+        request = self.message(1, "/new 新任务")
+        with self.assertLogs("feishu_codex_bridge.bridge", level="WARNING"):
+            await self.bridge.accept(request)
+            await self.finish_jobs()
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        first, second = self.feishu.reply.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(self.feishu.reply_markdown.await_args.kwargs, first.kwargs)
+        self.assertEqual(len(self.codex.create_calls), 1)
+
+    async def test_failed_steer_confirmation_never_resubmits_input(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        self.codex.active_threads.add("thread-a")
+        request = self.message(2, "/send 1 补充")
+        self.feishu.fail_for = request.message_id
+        with self.assertLogs("feishu_codex_bridge.bridge", level="WARNING"):
+            await self.bridge.accept(request)
+            await self.finish_jobs()
+        self.feishu.fail_for = None
+        await self.bridge.accept(request)
+        await self.finish_jobs()
+        self.assertEqual(self.codex.steer_calls, [("thread-a", "补充")])
+        self.assertFalse(self.codex.send_calls)
+
+    async def test_failed_start_releases_next_sender(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        self.codex.send = AsyncMock(side_effect=[CodexError("启动失败"), "第二条完成"])
+        await self.bridge.accept(self.message(2, "/send 1 第一条"))
+        await self.bridge.accept(self.message(3, "/send 1 第二条"))
+        await self.finish_jobs()
+        self.assertEqual([call.args[1] for call in self.codex.send.await_args_list], ["第一条", "第二条"])
+        self.assertFalse(self.bridge._sending)
+        self.assertIn("第二条完成", self.feishu.quoted_replies[-1][1])
+
+    async def test_history_does_not_block_listener_or_change_target(self):
+        await self.bridge.accept(self.message(1, "/list"))
+        waiting, resume = asyncio.Event(), asyncio.Event()
+        self.codex.active_threads.add("thread-a")
+        history = self.codex.history
+
+        async def slow_history(*args):
+            waiting.set()
+            await resume.wait()
+            return await history(*args)
+
+        async def events():
+            yield self.message(2, "/history 1")
+            await waiting.wait()
+            yield self.message(3, "/stop 1")
+            self.codex.threads = [ThreadSummary("thread-b", "项目 B", "project-b", 0)]
+            yield self.message(4, "/list")
+
+        self.codex.history = slow_history
+        self.feishu.events = events
+        await asyncio.wait_for(self.bridge._listen(), 2)
+        self.assertEqual(self.codex.stop_calls, ["thread-a"])
+        resume.set()
+        await self.finish_jobs()
+        self.assertEqual(self.codex.history_calls, [("thread-a", 1, 5)])
+        self.assertIn("项目 A", self.feishu.replies[-1][1])
+
     async def test_stop_for_idle_conversation_keeps_it_accessible(self):
         await self.bridge.accept(self.message(1, "/list"))
         await self.bridge.accept(self.message(2, "/stop 1"))
         self.assertIn("当前没有正在运行的轮次", self.feishu.replies[-1][1])
         self.assertEqual(self.codex.stop_calls, [])
         await self.bridge.accept(self.message(3, "/history 1"))
+        await self.finish_jobs()
         self.assertEqual(self.codex.history_calls, [("thread-a", 1, 5)])
 
 
