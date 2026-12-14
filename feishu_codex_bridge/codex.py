@@ -13,8 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from .async_questions import encode_reply, replied_items
 from .history import HistoryMessage, HistoryPage, HistoryTurn
 from .progress import Progress, ProgressCallback, TurnProgress, external_progress, thread_status
+from .questions import QuestionCallback, QuestionRequest, parse_questions
 
 if TYPE_CHECKING:
     from websockets.asyncio.client import ClientConnection
@@ -81,9 +83,23 @@ class _Turn:
     final_text: str = ""
     fallback_text: str = ""
     needs_input: bool = False
+    unanswered: list[str] = field(default_factory=list)
+    on_question: QuestionCallback | None = None
+    external: bool = False
+    questions: dict[tuple[str, int | str], QuestionRequest] = field(default_factory=dict)
+
+    def expire_questions(self) -> None:
+        for question in self.questions.values():
+            question.expire()
+        self.questions.clear()
 
     def record(self, method: str, params: dict[str, Any]) -> None:
         if method == "turn/completed":
+            self.unanswered = [
+                item.question for (kind, _), request in self.questions.items()
+                if kind == "async" and request.active for item in request.questions
+            ]
+            self.expire_questions()
             turn = params.get("turn") or {}
             for item in turn.get("items", []):
                 self.record_item(item)
@@ -97,6 +113,8 @@ class _Turn:
                 self.record_item(params.get("item") or {})
 
     def record_item(self, item: dict[str, Any]) -> None:
+        if item.get("delivery") == "async" and item.get("questions"):
+            return
         content = item.get("text")
         if item.get("type") != "agentMessage" or not isinstance(content, str):
             return
@@ -577,6 +595,8 @@ class CodexClient:
         except (OSError, EOFError, ValueError, TypeError, AttributeError, CodexError):
             error_message = "Codex App Server 返回了无法读取的数据，连接已关闭。"
         finally:
+            for turn in self._turns.values():
+                turn.expire_questions()
             for pending in (*self._pending.values(), *(turn.done for turn in self._turns.values())):
                 if not pending.done():
                     pending.set_exception(CodexError(error_message) if error_message else _ResponseTooLarge())
@@ -596,6 +616,14 @@ class CodexClient:
             await self._decline_request(request_id, method)
             return
         if not turn or turn.done.done():
+            return
+        if method == "serverRequest/resolved" and request_id is None:
+            resolved = params.get("requestId")
+            if type(resolved) in (str, int):
+                if question := turn.questions.pop(("rpc", resolved), None):
+                    question.expire()
+                for queued in turn.early_events.values():
+                    queued[:] = [event for event in queued if event[2] != resolved]
             return
         if method == "thread/status/changed" and request_id is None and not turn_id:
             # Thread-wide flags have no turn id. Only apply them to a known,
@@ -621,12 +649,62 @@ class CodexClient:
     async def _dispatch_turn(
         self, turn: _Turn, method: str, params: dict[str, Any], request_id: int | str | None
     ) -> None:
-        if not turn.done.done():
-            if request_id is not None:
+        if turn.done.done():
+            return
+        if request_id is not None:
+            if method == "item/tool/requestUserInput" and type(request_id) in (str, int):
+                if self._offer_question(turn, params, request_id):
+                    return
+            if not turn.external:
                 turn.needs_input = True
                 await self._decline_request(request_id, method)
-            else:
-                turn.record(method, params)
+            return
+        if not turn.external and method in ("item/started", "item/completed"):
+            item = _mapping(params.get("item"))
+            if item.get("type") == "userMessage":
+                for item_id in replied_items(item):
+                    if question := turn.questions.get(("async", item_id)):
+                        question.expire()
+            if item.get("type") == "agentMessage" and item.get("delivery") == "async" and item.get("questions"):
+                display = _mapping(_mapping(item.get("moderation")).get("display"))
+                if method == "item/completed" and display.get("mode", "show") == "show":
+                    self._offer_question(turn, params, None)
+                return
+        turn.record(method, params)
+
+    def _offer_question(self, turn: _Turn, params: dict[str, Any], request_id: int | str | None) -> bool:
+        """Enqueue UI work without waiting for Feishu on the shared RPC reader."""
+        if turn.on_question is None:
+            return False
+        thread_id, turn_id = params["threadId"], turn.turn_id
+        item = _mapping(params.get("item")) if request_id is None else params
+        item_id = item.get("id" if request_id is None else "itemId")
+        if not turn_id or not _label(item_id):
+            return False
+        key = ("async", item_id) if request_id is None else ("rpc", request_id)
+        if key in turn.questions:
+            return True
+        questions = parse_questions(item.get("questions"), asynchronous=request_id is None)
+        if not questions:
+            return False
+
+        async def respond(answers: dict[str, str]) -> None:
+            if self._turns.get(thread_id) is not turn or turn.done.done() or key not in turn.questions:
+                raise CodexError("本轮已结束或问题已失效。")
+            if request_id is not None:
+                # JSON-RPC responses are connection-local. Never reconnect or retry one.
+                result = {k: {"answers": [value]} for k, value in answers.items()}
+                await self._write({"id": request_id, "result": {"answers": result}})
+            elif answers:
+                # Async questions are agent messages. Use Codex's structured reply
+                # envelope, and require the original turn to still be active.
+                text = encode_reply(item_id, questions, answers)
+                await self._steer(thread_id, turn_id, text)
+
+        question = QuestionRequest(thread_id, turn_id, questions, respond)
+        turn.questions[key] = question
+        turn.on_question(question)
+        return True
 
     async def _decline_request(self, request_id: int | str, method: str) -> None:
         response: dict[str, Any] = {"id": request_id}
@@ -869,6 +947,47 @@ class CodexClient:
             raise CodexError(unknown)
         return turn["id"]
 
+    async def replay_question(
+        self, thread_id: str, turn_id: str, on_question: QuestionCallback,
+    ) -> None:
+        """On explicit user request, listen for one pending question on a separate socket."""
+        if self.socket_path is None or thread_id in self._turns:
+            raise CodexError("未找到可回答的问题，请刷新 /list 或在原客户端查看。")
+        async with CodexClient(
+            self.command, env=self.env, socket_path=self.socket_path, request_timeout=self.request_timeout,
+        ) as reader:
+            if (await reader._thread_state(thread_id) != "waitingOnUserInput"
+                    or await reader.active_turn_id(thread_id) != turn_id):
+                raise CodexError("等待输入的轮次已变化，请刷新 /list。")
+            loop = asyncio.get_running_loop()
+            found: asyncio.Future[QuestionRequest] = loop.create_future()
+
+            def capture(question: QuestionRequest) -> None:
+                if not found.done():
+                    found.set_result(question)
+
+            # Install before resume. Its response and the replay can arrive in
+            # the same read. Never reject, interrupt or steer an external turn.
+            turn = _Turn(loop.create_future(), turn_id, on_question=capture, external=True)
+            reader._turns[thread_id] = turn
+            try:
+                response = await reader._request_connected("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+                thread = _mapping(response.get("thread"))
+                if thread.get("id") != thread_id or thread_status(thread.get("status")) != "waitingOnUserInput":
+                    raise CodexError("问题已失效，请刷新 /list。")
+                await asyncio.wait((found, turn.done), timeout=3, return_when=asyncio.FIRST_COMPLETED)
+                if not found.done() or not found.result().active or turn.done.done():
+                    raise CodexError("没有可在飞书回答的问题，请在原客户端处理。")
+                question = found.result()
+                on_question(question)
+                await question.closed.wait()
+            finally:
+                reader._turns.pop(thread_id, None)
+                turn.expire_questions()
+                if turn.done.done() and not turn.done.cancelled():
+                    turn.done.exception()
+                await reader._unsubscribe(thread_id)
+
     async def steer_if_running(
         self, thread_id: str, prompt: str, *, expected_turn_id: str | None = None,
     ) -> bool:
@@ -877,6 +996,10 @@ class CodexClient:
             raise CodexError("插话的目标轮次已变化或结束，本次内容未提交。请刷新进度后重试。")
         if turn_id is None:
             return False
+        await self._steer(thread_id, turn_id, prompt)
+        return True
+
+    async def _steer(self, thread_id: str, turn_id: str, prompt: str) -> None:
         try:
             result = await self._request("turn/steer", {
                 "threadId": thread_id,
@@ -889,7 +1012,6 @@ class CodexClient:
             raise
         if result.get("turnId") != turn_id:
             raise CodexError("Codex 未确认插话已送达指定轮次，请在原会话查看。")
-        return True
 
     async def stop_if_running(self, thread_id: str, *, expected_turn_id: str | None = None) -> bool:
         turn_id = await self.active_turn_id(thread_id)
@@ -908,6 +1030,7 @@ class CodexClient:
     async def send(
         self, thread_id: str, prompt: str, *,
         started: asyncio.Event | None = None, on_progress: ProgressCallback | None = None,
+        on_question: QuestionCallback | None = None,
     ) -> str:
         if thread_id in self._turns:
             raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
@@ -917,8 +1040,11 @@ class CodexClient:
             raise CodexError("Codex 返回的会话不是指定目标，请刷新会话列表。")
         if (target.get("status") or {}).get("type") == "active":
             raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
+        params: dict[str, Any] = {"threadId": thread_id, "excludeTurns": True}
+        if on_question and thread_status(target.get("status")) == "notLoaded":
+            params["config"] = {"features.default_mode_request_user_input": True}
         try:
-            resumed = await self._request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+            resumed = await self._request("thread/resume", params)
         except _RpcError as error:
             if error.code == -32600 and "has an active writer" in error.detail.casefold():
                 raise CodexError("此会话仍由另一个 Codex 进程占用。请在原客户端结束并退出该会话，待释放后重发 /send。") from error
@@ -929,23 +1055,31 @@ class CodexClient:
         try:
             if (thread.get("status") or {}).get("type") == "active":
                 raise CodexError("该会话正在运行，请等这一轮结束后再发送。")
-            return await self._run_turn(thread_id, prompt, started=started, on_progress=on_progress)
+            return await self._run_turn(
+                thread_id, prompt, started=started, on_progress=on_progress, on_question=on_question,
+            )
         finally:
             await self._unsubscribe(thread_id)
 
-    async def create(self, cwd: Path, prompt: str, *, on_progress: ProgressCallback | None = None) -> str:
-        started = await self._request("thread/start", {
+    async def create(
+        self, cwd: Path, prompt: str, *, on_progress: ProgressCallback | None = None,
+        on_question: QuestionCallback | None = None,
+    ) -> str:
+        params: dict[str, Any] = {
             "cwd": str(cwd),
             "ephemeral": False,
             "sandbox": "danger-full-access",
             "approvalPolicy": "never",
-        })
+        }
+        if on_question:
+            params["config"] = {"features.default_mode_request_user_input": True}
+        started = await self._request("thread/start", params)
         thread = started.get("thread") or {}
         thread_id = thread.get("id")
         if not isinstance(thread_id, str) or not thread_id.strip() or thread.get("ephemeral") is not False:
             raise CodexError("Codex 未能创建新的持久会话。")
         try:
-            return await self._run_turn(thread_id, prompt, on_progress=on_progress)
+            return await self._run_turn(thread_id, prompt, on_progress=on_progress, on_question=on_question)
         finally:
             await self._unsubscribe(thread_id)
 
@@ -1046,6 +1180,7 @@ class CodexClient:
         self, thread_id: str, prompt: str, *,
         started: asyncio.Event | None = None,
         on_progress: ProgressCallback | None = None,
+        on_question: QuestionCallback | None = None,
         sandbox_policy: dict[str, Any] | None = None,
         approval_policy: str | None = None,
     ) -> str:
@@ -1056,7 +1191,7 @@ class CodexClient:
             params["sandboxPolicy"] = sandbox_policy
         if approval_policy is not None:
             params["approvalPolicy"] = approval_policy
-        turn = _Turn(asyncio.get_running_loop().create_future())
+        turn = _Turn(asyncio.get_running_loop().create_future(), on_question=on_question)
         self._turns[thread_id] = turn
         try:
             result = await self._request("turn/start", params)
@@ -1067,8 +1202,12 @@ class CodexClient:
             turn.progress = TurnProgress(thread_id, info, on_progress)
             if started is not None:
                 started.set()
-            for method, params, request_id in turn.early_events.get(turn.turn_id, []):
-                await self._dispatch_turn(turn, method, params, request_id)
+            # A serverRequest/resolved event can remove buffered requests
+            # during a write. Remove each event before yielding to the reader.
+            queued = turn.early_events.get(turn.turn_id, [])
+            queued.reverse()
+            while queued:
+                await self._dispatch_turn(turn, *queued.pop())
             turn.early_events.clear()
             completed = await asyncio.wait_for(turn.done, timeout=self.turn_timeout)
         except asyncio.TimeoutError as exc:
@@ -1081,6 +1220,7 @@ class CodexClient:
             raise
         finally:
             self._turns.pop(thread_id, None)
+            turn.expire_questions()
             if not turn.done.done():
                 turn.done.cancel()
             if turn.done.cancelled() or turn.done.exception() is not None:
@@ -1098,7 +1238,10 @@ class CodexClient:
                 raise CodexError(note or "临时会话未能完成，请稍后重试。")
             raise CodexError(note or "Codex 本轮未完成，请在原会话查看状态。")
         text = turn.final_text or turn.fallback_text
-        return "\n\n".join(value for value in (note, text) if value) or "Codex 本轮没有返回文字。"
+        missed = ""
+        if turn.unanswered:
+            missed = "本轮结束前还有未回答的问题，如需补充请续聊。\n" + "\n".join(turn.unanswered)
+        return "\n\n".join(value for value in (note, text, missed) if value) or "Codex 本轮没有返回文字。"
 
     async def _interrupt(self, thread_id: str, turn_id: str | None) -> None:
         if turn_id is not None:

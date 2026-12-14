@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 _EVENT_KEY = "im.message.receive_v1"
@@ -24,6 +24,7 @@ _ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _ACTION = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _REVISION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_ANSWER_FIELD = re.compile(r"(?:choice|text)_(?:0|[1-9][0-9]*)")
 _STATUS_NAME = re.compile(r"[A-Za-z0-9_ -]{1,60}")
 _LOG = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class CardAction:
     revision: str
     index: int = 0
     prompt: str = ""
+    fields: dict[str, str] = field(default_factory=dict, hash=False, repr=False)
 
 
 def _valid_id(value: Any, prefix: str) -> bool:
@@ -188,11 +190,23 @@ def _parse_message(line: bytes) -> Message | None:
     )
 
 
-def _action_fields(value: Any) -> dict[str, Any]:
+def _action_fields(value: Any) -> dict[str, Any] | None:
     # lark-cli emits JSON strings, the unmodified v2 envelope uses objects.
+    if value is None or value == "":
+        return {}
     if isinstance(value, str):
-        return _json_object(value)
-    return value if isinstance(value, dict) else {}
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _valid_form_text(value: Any) -> bool:
+    return (
+        isinstance(value, str) and len(value) <= 1000 and "\x00" not in value
+        and not any("\ud800" <= char <= "\udfff" for char in value)
+    )
 
 
 def _parse_card_action(line: bytes) -> CardAction | None:
@@ -220,24 +234,35 @@ def _parse_card_action(line: bytes) -> CardAction | None:
         value = _action_fields(control.get("value"))
         form = _action_fields(control.get("form_value"))
 
-    if not (
+    if value is None or form is None or not (
         isinstance(event_id, str) and _EVENT_ID.fullmatch(event_id)
         and _valid_id(message_id, "om_") and _valid_id(chat_id, "oc_") and _valid_id(operator_id, "ou_")
     ):
         return None
 
     # Card 2.0 form submission buttons encode the revision in their name.
-    if isinstance(name, str) and name.startswith("submit_"):
+    prompt = ""
+    fields: dict[str, str] = {}
+    if isinstance(name, str) and name.startswith("answer_"):
+        action, revision, index = "submit_answer", name.removeprefix("answer_"), 0
+        for key, answer in form.items():
+            if not _ANSWER_FIELD.fullmatch(key):
+                return None
+            if answer is None or answer == "":
+                continue
+            if not _valid_form_text(answer):
+                return None
+            if key.startswith("choice_") and not re.fullmatch(r"0|[1-9][0-9]*", answer):
+                return None
+            fields[key] = answer
+    elif isinstance(name, str) and name.startswith("submit_"):
         action, revision, index = "submit", name.removeprefix("submit_"), 0
         prompt = form.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 1000:
-            return None
-        if "\x00" in prompt or any("\ud800" <= char <= "\udfff" for char in prompt):
+        if not _valid_form_text(prompt) or not prompt.strip():
             return None
     else:
         action, revision, index = value.get("action"), value.get("revision"), value.get("index", 0)
-        prompt = ""
-        if form or action == "submit":
+        if form or action in ("submit", "submit_answer"):
             return None
     if not (
         isinstance(action, str) and _ACTION.fullmatch(action)
@@ -245,7 +270,7 @@ def _parse_card_action(line: bytes) -> CardAction | None:
         and type(index) is int and 0 <= index <= 20
     ):
         return None
-    return CardAction(event_id, message_id, chat_id, operator_id, action, revision, index, prompt)
+    return CardAction(event_id, message_id, chat_id, operator_id, action, revision, index, prompt, fields)
 
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:

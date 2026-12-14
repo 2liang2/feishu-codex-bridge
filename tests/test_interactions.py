@@ -15,6 +15,7 @@ from feishu_codex_bridge.codex import CodexClient, CodexError, HistoryPage, Thre
 from feishu_codex_bridge.config import ConfigError, load_settings
 from feishu_codex_bridge.feishu import FeishuClient, FeishuError, Message, _parse_card_action
 from feishu_codex_bridge.progress import Progress
+from feishu_codex_bridge.questions import Choice, Question, QuestionRequest
 from feishu_codex_bridge.state import State
 
 
@@ -52,11 +53,14 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.feishu = AsyncMock(spec=FeishuClient)
         self.feishu.cards_enabled = True
         self.views = {}
+        self.question_cards = asyncio.Queue()
         self.counter = 0
 
         async def send(chat_id, card, **kwargs):
             key = f"om_card{len(self.views)}"
             self.views[key] = card
+            if any(b.get("name", "").startswith("answer_") for b in buttons(card)):
+                self.question_cards.put_nowait(key)
             return key
 
         async def patch(message_id, card):
@@ -223,7 +227,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未提交", str(self.views["om_card1"]))
 
     async def test_new_form_single_use_and_finish_on_same_card(self):
-        async def create(cwd, prompt, *, on_progress):
+        async def create(cwd, prompt, *, on_progress, on_question):
             on_progress(Progress("new-id", "turn", "active"))
             on_progress(Progress("new-id", "turn", "completed"))
             return "新建结果"
@@ -242,6 +246,213 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.feishu.reply_markdown.assert_awaited_once()
         self.assertEqual(self.feishu.reply_markdown.await_args.args[0], "om_card1")
         self.assertIn("新建结果", self.feishu.reply_markdown.await_args.args[1])
+
+    async def start_questions(self, *requests, existing=False):
+        async def run(target, prompt, *, on_question, on_progress=None, started=None):
+            if started:
+                started.set()
+            for request in requests:
+                on_question(request)
+            for request in requests:
+                await request.closed.wait()
+            return "问答结束"
+
+        if existing:
+            self.codex.send.side_effect = run
+            await self.command("/list")
+            await self.command("/send 2 继续")
+        else:
+            self.codex.create.side_effect = run
+            await self.command("/new 测试问答")
+
+    async def next_question_card(self):
+        return await asyncio.wait_for(self.question_cards.get(), 2)
+
+    def answer(self, key, **fields):
+        self.counter += 1
+        submit, = (button for button in buttons(self.views[key]) if button.get("form_action_type") == "submit")
+        action = _parse_card_action(json.dumps({
+            "header": {"event_type": "card.action.trigger", "event_id": f"event_{self.counter}"},
+            "event": {
+                "operator": {"open_id": "ou_me"}, "host": "im_message",
+                "context": {"open_message_id": key, "open_chat_id": "oc_chat"},
+                "action": {"tag": "button", "name": submit["name"], "form_value": fields},
+            },
+        }).encode())
+        self.assertIsNotNone(action)
+        return action
+
+    async def test_new_task_reopens_question_from_list_and_accepts_original_form_only_once(self):
+        request = QuestionRequest("a", "turn-a", (
+            Question("language", "语言", "选什么语言？", (Choice("中文"), Choice("英文"))),
+            Question("title", "标题", "输入标题"),
+        ), AsyncMock())
+        await self.start_questions(request)
+        original = await self.next_question_card()
+        self.assertIn("选什么语言", str(self.views[original]))
+        self.codex.active_turn_id.return_value = "another-turn"
+        await self.command("/list")
+        listing = self.views[next(reversed(self.views))]
+        self.assertNotIn("answer", [b["behaviors"][0]["value"]["action"] for b in buttons(listing)])
+        self.codex.active_turn_id.return_value = "turn-a"
+        await self.command("/list")
+        listing = next(reversed(self.views))
+        await self.bridge.accept(self.click(listing, "answer", 1))
+        reopened = await self.next_question_card()
+        self.assertNotEqual(original, reopened)
+        self.codex.replay_question.assert_not_called()
+        submit = self.answer(original, choice_0="0", text_1="使用说明")
+        duplicate = self.answer(reopened, choice_0="1", text_1="另一份")
+        await self.bridge.accept(submit)
+        await self.bridge.accept(submit)
+        await self.bridge.accept(duplicate)
+        await self.drain()
+        request.respond.assert_awaited_once_with({"language": "中文", "title": "使用说明"})
+        for key in (original, reopened):
+            self.assertIn("已提交回答", str(self.views[key]))
+            self.assertFalse(list(buttons(self.views[key])))
+            self.assertIsNone(self.state.card(key, "ou_me", "oc_chat"))
+        self.codex.create.assert_awaited_once()
+        self.codex.send.assert_not_called()
+        self.feishu.reply_markdown.assert_awaited_once()
+        self.assertIn("问答结束", self.feishu.reply_markdown.await_args.args[1])
+
+    async def test_reopening_two_questions_in_one_turn_uses_distinct_delivery_keys(self):
+        first, second = [
+            QuestionRequest("a", "turn-a", (Question("value", "", title),), AsyncMock())
+            for title in ("颜色", "字体")
+        ]
+        await self.start_questions(first, second)
+        await self.next_question_card()
+        await self.next_question_card()
+        await self.command("/list")
+        await self.command("/answer 1")
+        reopened = [await self.next_question_card(), await self.next_question_card()]
+        deliveries = [
+            (call.kwargs["request_id"], call.kwargs["key_suffix"]) for call in self.feishu.send_card.await_args_list
+            if any(b.get("name", "").startswith("answer_") for b in buttons(call.args[1]))
+        ]
+        self.assertEqual(len(set(deliveries)), 4)
+        for key in reversed(reopened):
+            await self.bridge.accept(self.answer(key, text_0="蓝色" if "颜色" in str(self.views[key]) else "仿宋"))
+        await self.drain()
+        first.respond.assert_awaited_once_with({"value": "蓝色"})
+        second.respond.assert_awaited_once_with({"value": "仿宋"})
+
+    async def test_question_rejects_wrong_owner_chat_or_invalid_input_before_valid_cancel(self):
+        request = QuestionRequest("b", "turn-b", (Question("title", "", "标题"),), AsyncMock())
+        await self.start_questions(request, existing=True)
+        key = await self.next_question_card()
+        submit = self.answer(key, text_0="标题")
+        for action in (
+            replace(submit, operator_id="ou_other", event_id="other_user"),
+            replace(submit, chat_id="oc_other", event_id="other_chat"),
+            replace(submit, message_id="om_unrelated", event_id="other_card"),
+            replace(submit, revision="wrong", event_id="old_revision"),
+            self.answer(key, text_0="   "),
+        ):
+            await self.bridge.accept(action)
+        await asyncio.sleep(0)  # Let the background submission validate the empty answer.
+        request.respond.assert_not_called()
+        self.assertTrue(request.active)
+        self.assertIn("第 1 题", self.feishu.send.await_args.args[1])
+        await self.bridge.accept(self.click(key, "cancel_question"))
+        await self.bridge.accept(submit)
+        await self.drain()
+        request.respond.assert_awaited_once_with({})
+        self.assertIn("已取消回答", str(self.views[key]))
+        self.codex.stop_if_running.assert_not_called()
+        self.codex.send.assert_awaited_once()
+        self.assertEqual(self.codex.send.await_args.args, ("b", "继续"))
+
+    async def test_expired_question_drops_late_card_and_text_submissions(self):
+        request = QuestionRequest("a", "turn-a", (Question("color", "", "颜色"),), AsyncMock())
+        await self.start_questions(request)
+        key = await self.next_question_card()
+        submit = self.answer(key, text_0="蓝色")
+        request.expire()
+        await self.bridge.accept(submit)
+        await self.drain()
+        self.assertFalse(list(buttons(self.views[key])))
+        self.assertIn("已失效", str(self.views[key]))
+        await self.command(f"/answer {submit.revision} 蓝色")
+        self.assertIn("已失效", self.feishu.send.await_args.args[1])
+        request.respond.assert_not_called()
+
+    async def question_text(self, request):
+        delivered = asyncio.Event()
+        parts = []
+
+        async def capture(chat_id, body, **kwargs):
+            parts.append(body)
+            if "/cancel" in body:
+                delivered.set()
+
+        self.feishu.send.side_effect = capture
+        await self.start_questions(request)
+        await asyncio.wait_for(delivered.wait(), 2)
+        instructions = "\n".join(parts)
+        self.assertIn("/answer q", instructions)
+        return instructions, instructions.split("/answer ", 1)[1].split()[0]
+
+    async def test_text_only_question_checks_owner_chat_and_accepts_numbered_answers(self):
+        self.bridge = Bridge(replace(self.settings, cards_enabled=False), self.state, self.feishu, self.codex)
+        request = QuestionRequest("a", "turn-a", (
+            Question("language", "", "语言", (Choice("中文"), Choice("英文"))),
+            Question("title", "", "标题"),
+        ), AsyncMock())
+        instructions, token = await self.question_text(request)
+        self.feishu.send_card.assert_not_called()
+        self.assertIn("2. 英文", instructions)
+        reply = f"/answer {token} 2\n说明"
+        await self.bridge.accept(Message("om_other", "oc_chat", "ou_other", reply))
+        await self.bridge.accept(Message("om_other_chat", "oc_other", "ou_me", reply))
+        await self.command(f"/answer {token} 1")
+        request.respond.assert_not_called()
+        await self.command(reply)
+        await self.command(reply)
+        await self.drain()
+        request.respond.assert_awaited_once_with({"language": "英文", "title": "说明"})
+
+    async def test_oversized_question_falls_back_to_complete_text_and_allows_cancel(self):
+        body = "长" * 11000 + "末尾"
+        request = QuestionRequest("a", "turn-a", (Question("long", "", body),), AsyncMock())
+        instructions, token = await self.question_text(request)
+        self.assertEqual(instructions.count("长"), 11000)
+        self.assertIn("末尾", instructions)
+        self.feishu.send_card.assert_awaited_once()  # Only the task receipt.
+        await self.command(f"/answer {token} /cancel")
+        await self.drain()
+        request.respond.assert_awaited_once_with({})
+
+    async def test_shared_desktop_question_replays_only_on_explicit_open(self):
+        settings = replace(self.settings, codex_socket=self.path.parent / "fake.sock")
+        self.bridge = Bridge(settings, self.state, self.feishu, self.codex)
+        self.codex.list_threads.return_value = ThreadPage([
+            ThreadSummary("a", "待回答", "app", 0, "active", ("waitingOnUserInput",)),
+            ThreadSummary("b", "待审批", "app", 0, "active", ("waitingOnUserInput", "waitingOnApproval")),
+            ThreadSummary("c", "轮次不明", "app", 0, "active", ("waitingOnUserInput",)),
+        ], False)
+        self.codex.active_turn_id.side_effect = lambda key: {"a": "turn-a", "b": "turn-b", "c": None}[key]
+        request = QuestionRequest("a", "turn-a", (Question("title", "", "标题"),), AsyncMock())
+
+        async def replay(thread_id, turn_id, on_question):
+            on_question(request)
+            await request.closed.wait()
+
+        self.codex.replay_question.side_effect = replay
+        await self.command("/list")
+        self.codex.replay_question.assert_not_called()
+        actions = [b["behaviors"][0]["value"] for b in buttons(self.views["om_card0"])]
+        self.assertEqual([item["index"] for item in actions if item["action"] == "answer"], [1])
+        await self.bridge.accept(self.click("om_card0", "answer", 1))
+        key = await self.next_question_card()
+        self.codex.replay_question.assert_awaited_once()
+        self.assertEqual(self.codex.replay_question.await_args.args[:2], ("a", "turn-a"))
+        await self.bridge.accept(self.answer(key, text_0="桌面问答"))
+        await self.drain()
+        request.respond.assert_awaited_once_with({"title": "桌面问答"})
+        self.assert_main_untouched()
 
     async def test_history_paging_and_summary_on_same_list(self):
         self.codex.history.return_value = HistoryPage("第一页", True)
@@ -491,7 +702,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         running, stopped = asyncio.Event(), asyncio.Event()
         asking, release = asyncio.Event(), asyncio.Event()
 
-        async def main(thread_id, prompt, *, started):
+        async def main(thread_id, prompt, *, started, on_question):
             started.set()
             running.set()
             await stopped.wait()
@@ -614,7 +825,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
             self.feishu.patch_card.side_effect = patch
             raise FeishuError("temporarily unavailable")
 
-        async def create(cwd, prompt, *, on_progress):
+        async def create(cwd, prompt, *, on_progress, on_question):
             on_progress(Progress("new-id", "turn", "completed"))
             return "新建结果"
 
@@ -636,7 +847,7 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             await patch(key, view)
 
-        async def run(thread_id, prompt, *, started, on_progress):
+        async def run(thread_id, prompt, *, started, on_progress, on_question):
             started.set()
             snapshot = replace(self.progress, thread_id=thread_id)
             on_progress(snapshot)

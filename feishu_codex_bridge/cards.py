@@ -9,6 +9,7 @@ from typing import Any
 from .codex import ThreadPage
 from .presentation import MAX_PAGE, permission_label, session_status, session_title, single_line, thread_details
 from .progress import Progress
+from .questions import Question
 
 _Element = dict[str, Any]
 _ACTIVE = {"active", "waitingOnApproval", "waitingOnUserInput"}
@@ -99,17 +100,19 @@ def _navigation(page: int, has_more: bool) -> list[tuple[str, str]]:
 
 
 def _thread_buttons(
-    revision: str, *, active: bool, bound: bool, index: int | None = None,
+    revision: str, *, active: bool, bound: bool, index: int | None = None, answerable: bool = False,
 ) -> list[_Element]:
     actions = []
     if index is None:
         actions.append(("refresh", "刷新"))
     elif active:
         actions.append(("status", "进度"))
-    if not active:
-        actions.append(("send", "续聊"))
-    elif bound:
-        actions.extend([("send", "插话"), ("stop", "停止")])
+    if answerable:
+        actions.append(("answer", "回答"))
+    elif not active or bound:
+        actions.append(("send", "插话" if active else "续聊"))
+    if active and bound:
+        actions.append(("stop", "停止"))
 
     # Keep short list rows compact and split six controls into two rows on mobile.
     if index is not None and len(actions) == 1:
@@ -118,7 +121,8 @@ def _thread_buttons(
 
 
 def list_card(
-    result: ThreadPage, page: int, zone: tzinfo | None, revision: str, *, stoppable: set[int] | None = None,
+    result: ThreadPage, page: int, zone: tzinfo | None, revision: str, *,
+    stoppable: set[int] | None = None, answerable: set[str] | None = None,
 ) -> _Element:
     elements = []
     for index, thread in enumerate(result.threads, 1):
@@ -133,7 +137,10 @@ def list_card(
         elements.append(_block(
             _text(f"{index}. {session_title(thread)}"),
             _text(f"{session_status(thread)} · {project} · {updated or '—'}\n{details}", caption=True),
-            *_thread_buttons(revision, active=active, bound=bound, index=index),
+            *_thread_buttons(
+                revision, active=active, bound=bound, index=index,
+                answerable=answerable is not None and thread.thread_id in answerable,
+            ),
             color="blue" if active else "grey",
         ))
     if not elements:
@@ -204,7 +211,10 @@ def progress_card(title: str, progress: Progress, zone: tzinfo | None, revision:
     for heading, detail in _sections(progress):
         elements.append(_block(_text(heading, caption=True), _text(detail)))
     if progress.thread_id and progress.status != "starting":
-        elements.extend(_thread_buttons(revision, active=progress.status in _ACTIVE, bound=bool(progress.turn_id)))
+        elements.extend(_thread_buttons(
+            revision, active=progress.status in _ACTIVE, bound=bool(progress.turn_id),
+            answerable=progress.status == "waitingOnUserInput" and bool(progress.turn_id),
+        ))
     return _card(f"Codex · {label}", _timing(progress, zone), elements, color)
 
 
@@ -241,10 +251,17 @@ def side_card(title: str, revision: str) -> _Element:
     )
 
 
+def _submit_button(name: str, label: str) -> _Element:
+    # Form submissions carry the button name and form_value, without behaviors.
+    return {
+        "tag": "button", "name": name, "form_action_type": "submit",
+        "width": "fill", "type": "primary_filled", "text": _plain(label),
+    }
+
+
 def _prompt_form(
     title: str, revision: str, heading: str, submit: str, hint: str, placeholder: str, *, color: str = "blue",
 ) -> _Element:
-    # Form submissions carry the button name and form_value, without behaviors.
     form = {
         "tag": "form", "name": "conversation", "elements": [
             {
@@ -252,14 +269,51 @@ def _prompt_form(
                 "input_type": "multiline_text", "rows": 4, "max_length": 1000,
                 "placeholder": _plain(placeholder),
             },
-            {
-                "tag": "button", "name": "submit_" + revision, "form_action_type": "submit",
-                "width": "fill", "type": "primary_filled", "text": _plain(submit),
-            },
+            _submit_button("submit_" + revision, submit),
         ],
     }
     elements = [_block(_text(hint), color=color), form, _buttons(revision, [("cancel", "取消")])]
     return _card(heading, title, elements)
+
+
+def question_card(title: str, questions: tuple[Question, ...], revision: str) -> _Element:
+    fields = []
+    for index, item in enumerate(questions):
+        heading = f"第 {index + 1} 题"
+        if item.header:
+            heading += f" · {item.header}"
+        details = [_text(heading, caption=True), _text(item.question)]
+        if item.options:
+            # The dropdown can clip long labels on mobile. Show every option in full above it.
+            labels = [
+                f"{i}. {choice.label}" + (f" · {choice.description}" if choice.description else "")
+                for i, choice in enumerate(item.options, 1)
+            ]
+            details.append(_text("\n".join(labels), caption=True))
+        fields.append(_block(*details))
+        if item.options:
+            fields.append({
+                "tag": "select_static", "name": f"choice_{index}", "width": "fill",
+                "required": not item.allow_other, "placeholder": _plain("请选择一项"),
+                "options": [
+                    {"text": _plain(f"{i + 1}. {single_line(choice.label, 60)}"), "value": str(i)}
+                    for i, choice in enumerate(item.options)
+                ],
+            })
+        if item.allow_other or not item.options:
+            if item.options:
+                fields.append(_text("也可直接输入答案。两者都填时，以输入内容为准。", caption=True))
+            fields.append({
+                "tag": "input", "name": f"text_{index}", "width": "fill",
+                "required": not item.options, "placeholder": _plain("输入其他答案" if item.options else "请输入答案"),
+                "input_type": "multiline_text", "rows": 2, "max_length": 1000,
+            })
+    fields.append(_submit_button("answer_" + revision, "提交回答"))
+    form = {"tag": "form", "name": "questions", "elements": fields}
+    cancel = _buttons(revision, [("cancel_question", "取消")], primary=False)
+    return _card("Codex 等你回答", title, [
+        form, _text("取消仅跳过这组问题。停止任务请用「停止」。", caption=True), cancel,
+    ])
 
 
 def confirm_stop_card(title: str, revision: str) -> _Element:

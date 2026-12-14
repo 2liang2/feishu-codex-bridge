@@ -60,6 +60,52 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(_parse_card_action(json.dumps(payload).encode()), CardAction(
             "e2", "om_card", "oc_sample", "ou_sample", "next", "1704feed",
         ))
+        answers = {"choice_0": "0", "text_0": "补充说明", "text_1": "其他答案"}
+        payload["event"]["action"] = {"tag": "button", "name": "answer_1704feed", "form_value": answers}
+        self.assertEqual(_parse_card_action(json.dumps(payload).encode()), CardAction(
+            "e2", "om_card", "oc_sample", "ou_sample", "submit_answer", "1704feed", fields=answers,
+        ))
+
+    def test_answer_form_reads_cli_json_and_preserves_zero_and_free_text(self):
+        answers = {"choice_0": "0", "text_0": "  第一行\n第二行  ", "choice_1": "12", "text_2": "📝" * 1000}
+        payload = {
+            **_CARD, "action_name": "answer_1704feed",
+            "form_value": json.dumps({**answers, "text_1": "", "choice_2": None}),
+        }
+        del payload["action_value"]
+        self.assertEqual(_parse_card_action(json.dumps(payload).encode()), CardAction(
+            "event-1", "om_card", "oc_sample", "ou_sample", "submit_answer", "1704feed", fields=answers,
+        ))
+        # An empty form is omitted by the CLI. Let the question handler flag missing answers.
+        del payload["form_value"]
+        self.assertEqual(_parse_card_action(json.dumps(payload).encode()), CardAction(
+            "event-1", "om_card", "oc_sample", "ou_sample", "submit_answer", "1704feed",
+        ))
+
+    def test_question_buttons_use_normal_callback_values(self):
+        for action in ("answer", "cancel_question"):
+            payload = {**_CARD, "action_value": json.dumps({"action": action, "revision": "1704feed"})}
+            self.assertEqual(_parse_card_action(json.dumps(payload).encode()), CardAction(
+                "event-1", "om_card", "oc_sample", "ou_sample", action, "1704feed",
+            ))
+
+    def test_answer_form_rejects_malformed_fields_and_forged_submissions(self):
+        base = {**_CARD, "action_name": "answer_1704feed", "action_value": ""}
+        for form in (
+            "not JSON", "[]", {"prompt": "x"}, {"text_-1": "x"}, {"choice_00": "1"},
+            {"choice_0": 0}, {"choice_0": True}, {"choice_0": "01"}, {"choice_0": "-1"},
+            {"choice_0": "１２"}, {"choice_0": ["0"]}, {"text_0": {"value": "x"}},
+            {"text_0": "a" * 1001}, {"text_0": "\x00"}, {"text_0": "\ud800"},
+        ):
+            with self.subTest(form=form):
+                self.assertIsNone(_parse_card_action(json.dumps({**base, "form_value": form}).encode()))
+        for fields in (
+            {"action_tag": "select_static"}, {"action_name": "answer_"}, {"action_name": "answer_/x"},
+            {"action_name": "", "action_value": {"action": "submit_answer", "revision": "1704feed"}},
+            {"action_name": "", "action_value": _CARD["action_value"], "form_value": {"text_0": "x"}},
+        ):
+            with self.subTest(fields=fields):
+                self.assertIsNone(_parse_card_action(json.dumps({**base, **fields}).encode()))
 
     def test_callback_rejects_wrong_host_missing_ids_and_invalid_controls(self):
         value = json.loads(_CARD["action_value"])

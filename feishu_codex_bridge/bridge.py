@@ -1,12 +1,14 @@
 """Route private Feishu commands to existing Codex conversations."""
 
 import asyncio
+import hashlib
 import logging
 import re
+import secrets
 import string
 from collections.abc import Coroutine, Iterable, Iterator
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, tzinfo
 from typing import Literal
 
@@ -19,6 +21,7 @@ from .presentation import (
     MAX_PAGE, permission_label, session_status, session_title, single_line as _single_line,
     thread_details as _thread_details,
 )
+from .questions import AnswerError, QuestionRequest, answer_instructions, text_fields
 from .state import CardBinding, State, Target
 
 LOG = logging.getLogger(__name__)
@@ -28,6 +31,7 @@ _MARKDOWN_PUNCTUATION = re.compile(f"[{re.escape(string.punctuation)}]")
 _HELP_ROWS = (
     ("/list [页码]", "查看运行状态、模型、思考强度和权限", "/list 2"),
     ("/status 序号", "查看本轮计划和最新进展，不调用模型", "/status 2"),
+    ("/answer 序号", "打开待回答的问题，按卡片或文字提示提交", "/answer 2"),
     ("/history 序号 [页码]", "查看对话，长页自动发送 Markdown 文件", "/history 2 1"),
     ("/summary 序号", "用 Markdown 概括最近的对话", "/summary 2"),
     ("/side 序号 问题", "只读侧聊，单独调用模型回答，不打断原任务", "/side 2 这个方案有什么风险？"),
@@ -149,6 +153,18 @@ class _Submission:
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass(frozen=True)
+class _Question:
+    request: QuestionRequest
+    owner: str
+    chat: str
+    title: str
+    token: str = field(default_factory=lambda: "q" + secrets.token_hex(6))
+
+    def available(self, message: Message) -> bool:
+        return self.request.active and self.owner == message.sender_id and self.chat == message.chat_id
+
+
 class Bridge:
     def __init__(self, settings: Settings, state: State, feishu: FeishuClient, codex: CodexClient) -> None:
         self.settings = settings
@@ -158,6 +174,8 @@ class Bridge:
         self._jobs: set[asyncio.Task[None]] = set()
         self._updating: set[str] = set()
         self._sending: dict[str, list[_Submission]] = {}
+        self._questions: dict[str, _Question] = {}
+        self._opening: set[str] = set()
         self._history_limit = asyncio.Semaphore(2)
         enabled = settings.cards_enabled and getattr(feishu, "cards_enabled", False)
         self.ui = CardUI(feishu, state, settings.timezone) if enabled else None
@@ -190,7 +208,7 @@ class Bridge:
 
         try:
             await self._dispatch(message)
-        except (UsageError, CodexError) as error:
+        except (UsageError, AnswerError, CodexError) as error:
             await self._report_error(message, error)
         except FeishuError:
             LOG.warning("The Feishu reply could not be confirmed.")
@@ -216,10 +234,17 @@ class Bridge:
                 raise UsageError("新建命令用法为 /new 消息。")
             self._start_job(Job(message, None, "新会话", "chat", prompt))
             return
-        if command not in {"/status", "/history", "/summary", "/side", "/send", "/stop"}:
+        if command not in {"/status", "/history", "/summary", "/side", "/send", "/stop", "/answer"}:
             raise UsageError("请输入 /help 查看可用命令。")
 
         args = rest.split(maxsplit=1)
+        if command == "/answer" and args and args[0].startswith("q"):
+            if len(args) != 2:
+                raise UsageError("请在问题代号后填写答案。")
+            question = self._get_question(message, args[0])
+            fields = None if args[1].strip() == "/cancel" else text_fields(question.questions, args[1])
+            self._track(asyncio.create_task(self._submit_answer(message, question, fields)))
+            return
         if command == "/side" and len(args) < 2:
             raise UsageError("侧聊用法为 /side 序号 问题。例如 /side 2 这个方案有什么风险？")
         if not args:
@@ -233,6 +258,12 @@ class Bridge:
         if target is None:
             raise UsageError("最新列表里没有这个序号，请先发 /list 再试。")
         thread_id, title = target
+
+        if command == "/answer":
+            if tail:
+                raise UsageError("请先用 /answer 序号 打开问题，再按提示提交。")
+            self._open_question(message, Target(thread_id, title))
+            return
 
         if command == "/status":
             if tail:
@@ -293,7 +324,7 @@ class Bridge:
             if binding.revision != event.revision:
                 raise UsageError("卡片内容已变化，请使用最新的按钮。")
             await self._act(message, binding, event)
-        except (UsageError, CodexError) as error:
+        except (UsageError, AnswerError, CodexError) as error:
             await self._report_error(message, error)
         except FeishuError:
             await self._report_error(message, UsageError("卡片操作未能确认，请用 /list 或 /status 序号 核对。"))
@@ -319,6 +350,12 @@ class Bridge:
                 return
             target = card.targets[event.index - 1]
         elif event.index:
+            return
+        elif card.kind == "question":
+            if action in {"submit_answer", "cancel_question"}:
+                question = self._get_question(message, card.revision)
+                fields = event.fields if action == "submit_answer" else None
+                self._track(asyncio.create_task(self._submit_answer(message, question, fields)))
             return
         elif card.kind in ("form", "side", "confirm"):
             # Consume even across restarts and double clicks with different event IDs.
@@ -368,7 +405,9 @@ class Bridge:
         else:
             return
 
-        if action == "side":
+        if action == "answer" and target.turn_id:
+            self._open_question(message, target)
+        elif action == "side":
             form = CardBinding("side", (Target(target.thread_id, target.title),))
             await ui.show(message, form, cards.side_card(target.title, form.revision))
         elif action == "status" and card.kind == "list" and target.active:
@@ -390,6 +429,89 @@ class Bridge:
                 raise UsageError("该轮次已变化或无法确认，请刷新进度后重试。")
             confirm = CardBinding("confirm", (target,))
             await ui.show(message, confirm, cards.confirm_stop_card(target.title, confirm.revision))
+
+    def _get_question(self, message: Message, token: str) -> QuestionRequest:
+        entry = self._questions.get(token)
+        if entry is None or not entry.available(message):
+            raise AnswerError("问题已处理或已失效，请刷新 /list。")
+        return entry.request
+
+    def _offer_question(self, message: Message, title: str, request: QuestionRequest) -> None:
+        entry = _Question(request, message.sender_id, message.chat_id, title)
+        self._questions[entry.token] = entry
+        self._track(asyncio.create_task(self._present_question(message, entry, initial=True)))
+
+    async def _submit_answer(
+        self, message: Message, request: QuestionRequest, fields: dict[str, str] | None,
+    ) -> None:
+        try:
+            await request.submit(fields)
+            if not message.event_id:
+                await self._send(message, request.outcome)
+        except (AnswerError, CodexError) as error:
+            await self._report_error(message, error)
+        except FeishuError:
+            LOG.warning("Could not confirm the text answer. The request will not be retried.")
+
+    async def _present_question(self, message: Message, entry: _Question, *, initial: bool = False) -> None:
+        request, token = entry.request, entry.token
+        # A turn may ask multiple times, and a list can reopen an existing
+        # question. Each delivery needs its own idempotency key.
+        delivery = f"{message.event_id or message.message_id}:{token}"
+        source = replace(message, event_id=hashlib.sha256(delivery.encode()).hexdigest())
+        message_id = None
+        try:
+            if not request.active:
+                return
+            if self.ui:
+                view = cards.question_card(entry.title, request.questions, token)
+                if card_fits(view):
+                    try:
+                        message_id = await self.ui.show(source, CardBinding("question", revision=token), view)
+                    except FeishuError:
+                        LOG.warning("Question card unavailable. Sending text.")
+            if not message_id and request.active:
+                try:
+                    await self._send_long(source, answer_instructions(entry.title, request.questions, token))
+                except FeishuError:
+                    LOG.warning("Question delivery unconfirmed. The owner can reopen it from /list.")
+            await request.closed.wait()
+            if message_id and self.ui:
+                try:
+                    await self.ui.notice(replace(message, message_id=message_id), entry.title, request.outcome)
+                except FeishuError:
+                    LOG.warning("Could not replace an expired question card.")
+                else:
+                    self.state.forget_card(message_id)
+        finally:
+            if initial:
+                self._questions.pop(token, None)
+
+    def _open_question(self, message: Message, target: Target) -> None:
+        pending = [entry for entry in self._questions.values()
+                   if entry.request.thread_id == target.thread_id and entry.available(message)
+                   and (target.turn_id is None or entry.request.turn_id == target.turn_id)]
+        if pending:
+            for entry in pending:
+                self._track(asyncio.create_task(self._present_question(message, entry)))
+        elif target.thread_id not in self._opening:
+            self._opening.add(target.thread_id)
+            self._track(asyncio.create_task(self._replay_question(message, target)))
+        else:
+            raise UsageError("正在读取问题，请稍候。")
+
+    async def _replay_question(self, message: Message, target: Target) -> None:
+        try:
+            turn_id = target.turn_id or await self.codex.active_turn_id(target.thread_id)
+            if not turn_id or not self.settings.codex_socket:
+                raise UsageError("没有可在飞书回答的问题，请在原客户端查看。")
+            await self.codex.replay_question(
+                target.thread_id, turn_id, lambda request: self._offer_question(message, target.title, request),
+            )
+        except (CodexError, UsageError) as error:
+            await self._report_error(message, error)
+        finally:
+            self._opening.discard(target.thread_id)
 
     def _start_view(self, message: Message, view: Coroutine[None, None, None], *, update: bool) -> None:
         # Two clicks on the same revision can arrive before the first patch.
@@ -438,7 +560,16 @@ class Bridge:
             targets = await asyncio.gather(*(self._list_target(thread) for thread in result.threads))
             binding = CardBinding("list", tuple(targets), page, result.has_more)
             stoppable = {i for i, target in enumerate(targets, 1) if target.turn_id}
-            view = cards.list_card(result, page, self.settings.timezone, binding.revision, stoppable=stoppable)
+            pending = {(e.request.thread_id, e.request.turn_id) for e in self._questions.values() if e.available(message)}
+            answerable = {
+                t.thread_id for t, thread in zip(targets, result.threads)
+                if t.turn_id and ((t.thread_id, t.turn_id) in pending
+                                  or (self.settings.codex_socket and "waitingOnUserInput" in thread.active_flags
+                                      and "waitingOnApproval" not in thread.active_flags))
+            }
+            view = cards.list_card(
+                result, page, self.settings.timezone, binding.revision, stoppable=stoppable, answerable=answerable,
+            )
             self.state.invalidate_list(message.sender_id, message.chat_id)
             try:
                 await self.ui.show(message, binding, view, update=update)
@@ -574,7 +705,11 @@ class Bridge:
                 if not await self._acknowledge(job, "已收到，正在创建新会话。", live):
                     return
                 options = {"on_progress": live.publish} if live else {}
-                result = await self.codex.create(self.settings.new_thread_cwd, job.prompt, **options)
+                result = await self.codex.create(
+                    self.settings.new_thread_cwd, job.prompt,
+                    on_question=lambda req: self._offer_question(job.message, f"新会话 · {req.thread_id[-6:]}", req),
+                    **options,
+                )
                 label = "Codex 回复"
             elif job.kind == "side":
                 if not await self._acknowledge(job, f"已收到，正在为「{job.title}」单独回答侧聊问题。", None):
@@ -632,7 +767,10 @@ class Bridge:
                 return None
             slot.owns_turn = True
             options = {"on_progress": live.publish} if live else {}
-            return await self.codex.send(thread_id, prompt, started=slot.started, **options)
+            return await self.codex.send(
+                thread_id, prompt, started=slot.started,
+                on_question=lambda req: self._offer_question(job.message, job.title, req), **options,
+            )
         finally:
             slot.started.set()
             slot.finished.set()

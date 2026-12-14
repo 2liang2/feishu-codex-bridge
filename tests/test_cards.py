@@ -6,10 +6,12 @@ from datetime import timezone
 from unittest.mock import patch
 
 from feishu_codex_bridge.cards import (
-    confirm_stop_card, history_card, list_card, notice_card, progress_card, progress_text, prompt_card, side_card,
+    confirm_stop_card, history_card, list_card, notice_card, progress_card, progress_text, prompt_card,
+    question_card, side_card,
 )
 from feishu_codex_bridge.codex import ThreadPage, ThreadSummary
 from feishu_codex_bridge.progress import Progress
+from feishu_codex_bridge.questions import Choice, Question
 
 REVISION = "12345678abcdef90"
 
@@ -78,6 +80,23 @@ class CardTests(unittest.TestCase):
         for row in components(card, "column_set"):
             self.assertLessEqual(len(row["columns"]), 4)
 
+    def test_list_answer_replaces_steer_only_for_pending_questions_even_without_turn_id(self):
+        rows = [
+            ThreadSummary("thread-1", "甲", "a", 0, "active", ("waitingOnUserInput",)),
+            ThreadSummary("thread-2", "乙", "a", 0, "active"),
+            ThreadSummary("thread-3", "丙", "a", 0, "active"),
+            ThreadSummary("thread-4", "丁", "a", 0, "idle"),
+        ]
+        card = list_card(ThreadPage(rows, False), 1, None, REVISION,
+                         stoppable={1, 2}, answerable={"thread-1", "thread-3"})
+        answers = [value for value in actions(card) if value["action"] == "answer"]
+        self.assertEqual(answers, [{"action": "answer", "revision": REVISION, "index": i} for i in (1, 3)])
+        self.assertEqual([v["index"] for v in actions(card) if v["action"] == "send"], [2, 4])
+        self.assertEqual([v["index"] for v in actions(card) if v["action"] == "stop"], [1, 2])
+        self.assertEqual(content(card).count("回答"), 2)
+        self.assertEqual(content(card).count("插话"), 1)
+        self.assertNotIn("thread-", json.dumps(card))
+
     def test_stopping_and_supplementing_running_tasks_require_bound_turns(self):
         rows = [ThreadSummary(key, key, "a", 0, "active") for key in ("a", "b")]
         card = list_card(ThreadPage(rows, False), 1, None, REVISION, stoppable={2})
@@ -115,6 +134,14 @@ class CardTests(unittest.TestCase):
         self.assertNotIn("补充", content(card))
         self.assertEqual({v["action"] for v in actions(card)}, {"refresh", "history", "summary", "send", "stop", "side"})
 
+    def test_answer_button_on_progress_only_when_waiting_for_input_in_known_turn(self):
+        for status, turn_id, show in (
+            ("waitingOnUserInput", "turn", True), ("waitingOnApproval", "turn", False),
+            ("waitingOnUserInput", None, False),
+        ):
+            card = progress_card("会话", Progress("thread", turn_id, status), None, REVISION)
+            self.assertEqual("answer" in [v["action"] for v in actions(card)], show)
+
     def test_side_entry_on_progress_is_thread_scoped_and_fits_mobile(self):
         for status in ("active", "waitingOnApproval", "idle", "notLoaded", "completed", "failed", "interrupted"):
             with self.subTest(status=status):
@@ -125,6 +152,56 @@ class CardTests(unittest.TestCase):
                 self.assertIn("侧聊", content(card))
                 for row in components(card, "column_set"):
                     self.assertLessEqual(len(row["columns"]), 3)
+
+    def test_question_card_collects_all_answers_in_one_form_with_separate_cancel(self):
+        options = (Choice("中文", "简体中文"), Choice("英语", "英文版"))
+        questions = (
+            Question("private-id-a", "语言", "第一版使用哪种语言？", options),
+            Question("private-id-b", "翻译", "需要翻译到哪种语言？", options, allow_other=True),
+            Question("private-id-c", "收件人", "如何称呼收件人？"),
+        )
+        card = question_card("发布计划", questions, REVISION)
+        self.assertEqual(card["schema"], "2.0")
+        self.assertFalse(card["config"]["enable_forward"])
+        self.assertNotIn("private-id-", json.dumps(card))
+        self.assertIn("发布计划", content(card))
+        self.assertIn("以输入内容为准", content(card))
+        form, = components(card, "form")
+        self.assertIn(form, card["body"]["elements"])
+        for question in questions:
+            self.assertIn(question.header, content(form))
+            self.assertIn(question.question, content(form))
+        fields = {field["name"]: field for field in form["elements"] if "name" in field}
+        self.assertEqual(set(fields), {"choice_0", "choice_1", "text_1", "text_2", "answer_" + REVISION})
+        for key in ("choice_0", "choice_1"):
+            self.assertEqual(fields[key]["tag"], "select_static")
+            self.assertEqual([option["value"] for option in fields[key]["options"]], ["0", "1"])
+            self.assertEqual(fields[key]["required"], key == "choice_0")
+        for key in ("text_1", "text_2"):
+            self.assertEqual(fields[key]["tag"], "input")
+            self.assertEqual(fields[key]["max_length"], 1000)
+            self.assertEqual(fields[key]["required"], key == "text_2")
+        submit, = components(form, "button")
+        self.assertEqual(submit["name"], "answer_" + REVISION)
+        self.assertEqual(submit["form_action_type"], "submit")
+        self.assertTrue(all("behaviors" not in field for field in fields.values()))
+        self.assertEqual(actions(card), [{"action": "cancel_question", "revision": REVISION}])
+
+    def test_question_card_preserves_full_option_text_and_uses_unique_short_menu_labels(self):
+        prefix = "**选项** <at id=all>" * 20
+        choices = (Choice(prefix + "甲", "详细说明" * 100), Choice(prefix + "乙", ""))
+        question = Question("private", "", "第一行\n第二行" * 80, choices)
+        card = question_card("测试", (question,), REVISION)
+        self.assertFalse(list(components(card, "markdown")))
+        self.assertIn(question.question, content(card))
+        for choice in choices:
+            self.assertIn(choice.label, content(card))
+            self.assertIn(choice.description, content(card))
+        menu, = components(card, "select_static")
+        first, second = (option["text"]["content"] for option in menu["options"])
+        self.assertNotEqual(first, second)
+        self.assertLess(len(first), 100)
+        self.assertLess(len(json.dumps(card, ensure_ascii=False).encode()), 30 * 1024)
 
     def test_side_question_form_declares_scope_and_keeps_standard_submit_protocol(self):
         card = side_card("项目 A", REVISION)

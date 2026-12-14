@@ -64,7 +64,7 @@ class FakeCodex:
         self.history_calls.append((thread_id, page, page_size))
         return HistoryPage("用户：测试消息\nCodex：测试回复", False)
 
-    async def send(self, thread_id, prompt, *, started=None):
+    async def send(self, thread_id, prompt, *, started=None, on_question=None):
         self.send_calls.append((thread_id, prompt))
         if started is not None:
             started.set()
@@ -93,7 +93,7 @@ class FakeCodex:
         self.summary_calls.append((thread_id, turns))
         return "已完成：测试。"
 
-    async def create(self, cwd, prompt):
+    async def create(self, cwd, prompt, *, on_question=None):
         self.create_calls.append((cwd, prompt))
         self.threads = [ThreadSummary("new-thread", "新测试会话", "project-new", 0), *self.threads]
         return "新会话已收到第一条消息。"
@@ -175,7 +175,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.feishu.chat_ids), {"oc_private"})
 
     async def test_long_result_and_execution_error_quote_the_triggering_command(self):
-        async def create(cwd, prompt):
+        async def create(cwd, prompt, *, on_question=None):
             if prompt == "执行失败":
                 raise CodexError("本轮失败")
             return "字" * (MAX_REPLY_CHARS + 1)
@@ -273,7 +273,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         allow_start = asyncio.Event()
         allow_finish = asyncio.Event()
 
-        async def send(thread_id, prompt, *, started=None):
+        async def send(thread_id, prompt, *, started=None, on_question=None):
             self.codex.send_calls.append((thread_id, prompt))
             if thread_id == "thread-b":
                 if started is not None:
@@ -320,7 +320,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         cleaning_up = asyncio.Event()
         allow_cleanup = asyncio.Event()
 
-        async def send(thread_id, prompt, *, started=None):
+        async def send(thread_id, prompt, *, started=None, on_question=None):
             self.codex.send_calls.append((thread_id, prompt))
             if started is not None:
                 started.set()
