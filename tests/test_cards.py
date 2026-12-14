@@ -6,10 +6,11 @@ from datetime import timezone
 from unittest.mock import patch
 
 from feishu_codex_bridge.cards import (
-    confirm_stop_card, history_card, list_card, notice_card, progress_card, progress_text, prompt_card,
+    confirm_stop_card, history_card, list_card, model_card, notice_card, progress_card, progress_text, prompt_card,
     question_card, side_card,
 )
 from feishu_codex_bridge.codex import ThreadPage, ThreadSummary
+from feishu_codex_bridge.models import SANDBOX_LABELS, ModelOption, NewSettings
 from feishu_codex_bridge.progress import Progress
 from feishu_codex_bridge.questions import Choice, Question
 
@@ -41,6 +42,17 @@ def content(card):
 
 
 class CardTests(unittest.TestCase):
+    def test_list_distinguishes_identical_truncated_titles_by_session_suffix(self):
+        page = ThreadPage([
+            ThreadSummary("private-prefix-00ab12", "同" * 80, "项目", 0, "active"),
+            ThreadSummary("private-prefix-93cdef", "同" * 80, "项目", 0, "idle"),
+        ], False)
+        card = list_card(page, 2, None, REVISION)
+        for index, suffix in enumerate(("00ab12", "93cdef"), 1):
+            self.assertIn(f"{index}. " + "同" * 69 + f"… · {suffix}", content(card))
+            self.assertNotIn(suffix, json.dumps(actions(card)))
+        self.assertNotIn("private-prefix", json.dumps(card))
+
     def test_list_targets_are_opaque_and_use_card_row_numbers(self):
         page = ThreadPage([
             ThreadSummary("thread-secret-a", "**项目** <at id=all>", "开发", 100, "active",
@@ -240,6 +252,72 @@ class CardTests(unittest.TestCase):
         self.assertNotIn("第 1 步", view)
         self.assertLess(len(view), 4000)
 
+    def test_model_refresh_is_separate_from_saving_effort_and_permissions(self):
+        models = (
+            ModelOption("fast", "快速", ("low", "medium"), "low"),
+            ModelOption("deep", "深入", ("high", "ultra"), "high"),
+        )
+        for selected in models:
+            profile = NewSettings(selected.model, selected.efforts[-1], "workspace-write")
+            card = model_card(models, profile, REVISION)
+            self.assertEqual(card["schema"], "2.0")
+            self.assertFalse(card["config"]["enable_forward"])
+            form, = components(card, "form")
+            model, effort, sandbox = components(card, "select_static")
+            self.assertIn(model, card["body"]["elements"])
+            self.assertIn(form, card["body"]["elements"])
+            self.assertEqual(model["name"], "model")
+            self.assertEqual(model["initial_option"], selected.model)
+            self.assertEqual([entry["value"] for entry in model["options"]], ["fast", "deep"])
+            self.assertEqual(model["behaviors"], [
+                {"type": "callback", "value": {"action": "pick_model", "revision": REVISION}},
+            ])
+            self.assertEqual(list(components(form, "select_static")), [effort, sandbox])
+            for menu, name in ((effort, "effort"), (sandbox, "sandbox")):
+                self.assertEqual(menu["name"], name)
+                self.assertTrue(menu["required"])
+                self.assertNotIn("behaviors", menu)
+                self.assertEqual(menu["initial_option"], getattr(profile, name))
+            self.assertEqual(tuple(entry["value"] for entry in effort["options"]), selected.efforts)
+            self.assertEqual({entry["value"]: content(entry) for entry in sandbox["options"]}, SANDBOX_LABELS)
+            submit, = components(form, "button")
+            self.assertEqual(submit["name"], "save_model_" + REVISION)
+            self.assertEqual(submit["form_action_type"], "submit")
+            self.assertNotIn("behaviors", submit)
+            self.assertEqual(actions(card), [
+                {"action": "reset_model", "revision": REVISION}, {"action": "cancel", "revision": REVISION},
+            ])
+            for phrase in ("已有会话不受影响", "先选模型", "保存设置", "完全访问", "工作区外", "不会请求审批"):
+                self.assertIn(phrase, content(card))
+            self.assertNotIn("待恢复", content(card))
+
+    def test_model_reset_is_a_preview_and_the_user_can_return_to_a_draft(self):
+        models = tuple(ModelOption(key, "<at id=all>", ("medium",), "medium") for key in ("a", "b"))
+        profile = NewSettings("a", "medium", "danger-full-access")
+        card = model_card(models, profile, REVISION, editing_new=True, resetting=True)
+        self.assertFalse(list(components(card, "markdown")))
+        model = next(components(card, "select_static"))
+        self.assertNotEqual(content(model["options"][0]), content(model["options"][1]))
+        for phrase in ("待恢复默认设置", "跟随 Codex", "完全访问", "保存设置", "返回新建", "保留草稿"):
+            self.assertIn(phrase, content(card))
+
+    def test_new_chat_settings_button_preserves_raw_draft_and_respects_permissions(self):
+        draft = "  第一行\n    <at id=all>  "
+        for label in SANDBOX_LABELS.values():
+            profile = f"测试模型 · Ultra · {label}"
+            card = prompt_card("项目", REVISION, new=True, profile=profile, draft=draft)
+            self.assertIn(profile, content(card))
+            self.assertIn("不会请求审批", content(card))
+            self.assertEqual("工作区外" in content(card), label == "完全访问")
+            self.assertNotIn(draft, content(card))
+            field, = components(card, "input")
+            self.assertEqual(field["default_value"], draft)
+            self.assertFalse(field["required"])
+            self.assertEqual(field["max_length"], 1000)
+        other = prompt_card("项目", REVISION, profile=profile, draft=draft)
+        self.assertNotIn("default_value", next(components(other, "input")))
+        self.assertNotIn(profile, content(other))
+
     def test_submit_has_form_name_and_cancel_is_separate(self):
         for new in (True, False):
             card = prompt_card("项目", REVISION, new=new)
@@ -248,11 +326,14 @@ class CardTests(unittest.TestCase):
             field, = components(form, "input")
             self.assertEqual(field["name"], "prompt")
             self.assertEqual(field["input_type"], "multiline_text")
-            self.assertTrue(field["required"])
-            submit, = components(form, "button")
-            self.assertNotIn("behaviors", submit)
-            self.assertEqual(submit["form_action_type"], "submit")
-            self.assertEqual(submit["name"], "submit_" + REVISION)
+            self.assertEqual(field["required"], not new)
+            submits = list(components(form, "button"))
+            names = ["submit_" + REVISION] + (["edit_model_" + REVISION] if new else [])
+            self.assertEqual([button["name"] for button in submits], names)
+            for button in submits:
+                self.assertNotIn("behaviors", button)
+                self.assertEqual(button["form_action_type"], "submit")
+            self.assertEqual("修改配置" in content(card), new)
             self.assertEqual(actions(card), [{"action": "cancel", "revision": REVISION}])
             self.assertEqual("完全访问" in content(card), new)
 

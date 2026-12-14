@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from feishu_codex_bridge.bridge import MAX_REPLY_CHARS, Bridge
+from feishu_codex_bridge.bridge import MAX_REPLY_CHARS, Bridge, render_threads
 from feishu_codex_bridge.codex import CodexError, HistoryPage, ThreadPage, ThreadSummary
 from feishu_codex_bridge.config import ConfigError, load_settings
 from feishu_codex_bridge.feishu import FeishuError, Message
@@ -142,7 +142,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.codex.history_calls, [("thread-b", 3, 5)])
         self.assertEqual(self.codex.summary_calls, [("thread-b", 20)])
         self.assertCountEqual(self.codex.send_calls, [("thread-a", "第一行\n第二行"), ("thread-b", "更新文档")])
-        self.assertIn("| 1 | 未加载 | 项目 A |", self.feishu.replies[0][1])
+        self.assertIn(r"| 1 | 未加载 | 项目 A · read\-a |", self.feishu.replies[0][1])
         self.assertNotIn("thread-a", self.feishu.replies[0][1])
         self.assertEqual([title for _, title, _ in self.feishu.posts], ["Codex 会话 · 第 1 页", "Codex 会话 · 第 2 页"])
         self.assertCountEqual([message_id for message_id, _, _ in self.feishu.quoted_replies], ["om_2", "om_5", "om_6"])
@@ -168,7 +168,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.feishu.quoted_replies[-1][0], "om_1")
         self.assertIn("新会话已收到第一条消息。", self.feishu.quoted_replies[-1][1])
         await self.bridge.accept(self.message(2, "/list"))
-        self.assertIn("| 1 | 未加载 | 新测试会话 |", self.feishu.replies[-1][1])
+        self.assertIn("| 1 | 未加载 | 新测试会话 · thread |", self.feishu.replies[-1][1])
         await self.bridge.accept(self.message(3, "/send 1 继续"))
         await self.finish_jobs()
         self.assertEqual(self.codex.send_calls, [("new-thread", "继续")])
@@ -221,21 +221,25 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
     async def test_list_displays_status_and_session_settings(self):
         self.codex.threads = [
             ThreadSummary(
-                "thread-a", "项目 A", "project-a", 0, "active", model="gpt-6.2-sol",
+                "thread-0abc12", "项目 A", "project-a", 0, "active", model="gpt-6.2-sol",
                 reasoning_effort="high", permission_mode="dangerFullAccess", approval_policy="never",
             ),
-            ThreadSummary("thread-b", "项目 B", "project-b", 0, "active", ("waitingOnApproval",)),
+            ThreadSummary("thread-0742df", "项目 B", "project-b", 0, "active", ("waitingOnApproval",)),
             ThreadSummary(
-                "thread-c", "项目 C", "project-c", 0, "idle", model="custom|model",
+                "thread-5529ac", "项目 C", "project-c", 0, "idle", model="custom|model",
                 reasoning_effort="low", permission_mode="readOnly", approval_policy="on-request",
             ),
         ]
         await self.bridge.accept(self.message(1, "/list"))
         text = self.feishu.replies[-1][1]
         self.assertIn("| 序号 | 状态 | 会话 | 项目 | 更新时间 | 模型 | 思考强度 | 权限 |", text)
-        self.assertIn("| 1 | 运行中 | 项目 A |", text)
-        self.assertIn("| 2 | 等待审批 | 项目 B |", text)
-        self.assertIn("| 3 | 空闲 | 项目 C |", text)
+        self.assertIn("| 1 | 运行中 | 项目 A · 0abc12 |", text)
+        self.assertIn("| 2 | 等待审批 | 项目 B · 0742df |", text)
+        self.assertIn("| 3 | 空闲 | 项目 C · 5529ac |", text)
+        plain = render_threads(ThreadPage(self.codex.threads, False), 1, None)
+        for thread in self.codex.threads:
+            self.assertIn(f"{thread.title} · {thread.thread_id[-6:]}", plain)
+            self.assertNotIn(thread.thread_id, text + plain)
         self.assertIn(r"| gpt\-6\.2\-sol | high | 完全访问 · never |", text)
         self.assertIn("| — | — | — |", text)
         self.assertIn(r"| custom\|model | low | 只读 · on\-request |", text)
@@ -245,7 +249,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.codex.threads = [ThreadSummary("thread-a", title, r"a\|b", 0)]
         await self.bridge.accept(self.message(1, "/list"))
         text = self.feishu.posts[-1][2]
-        self.assertIn(r"项目 \| \*\*A\*\* \<at id\=all\> 第二行 | a\\\|b | —", text)
+        self.assertIn(r"项目 \| \*\*A\*\* \<at id\=all\> 第二行 · read\-a | a\\\|b | —", text)
         self.assertEqual(self.state.target("ou_owner", "oc_private", 1), ("thread-a", title.replace("\n", " ")))
 
     async def test_supplement_and_stop_do_not_wait_behind_running_send(self):

@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import TracebackType
 
+from .models import NewSettings
+
 
 @dataclass(frozen=True)
 class Target:
@@ -29,6 +31,9 @@ class CardBinding:
     page: int = 1
     has_more: bool = False
     revision: str = field(default_factory=lambda: secrets.token_hex(8))
+    selection: NewSettings | None = None
+    settings_version: int = 0
+    resetting: bool = False
 
 
 class State:
@@ -55,6 +60,15 @@ class State:
                     owner_id TEXT NOT NULL,
                     chat_id TEXT NOT NULL,
                     entries_json TEXT NOT NULL,
+                    PRIMARY KEY (owner_id, chat_id)
+                );
+                CREATE TABLE IF NOT EXISTS new_chat_settings (
+                    owner_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    sandbox TEXT,
                     PRIMARY KEY (owner_id, chat_id)
                 );
                 CREATE TABLE IF NOT EXISTS card_bindings (
@@ -168,6 +182,34 @@ class State:
         thread_id, title = entries[number - 1]
         return thread_id, title
 
+    def new_settings(self, owner_id: str, chat_id: str) -> tuple[NewSettings | None, int]:
+        row = self.db.execute(
+            "SELECT model, effort, sandbox, version FROM new_chat_settings WHERE owner_id=? AND chat_id=?",
+            (owner_id, chat_id),
+        ).fetchone()
+        if row is None:
+            return None, 0
+        return (NewSettings(*row[:3]) if row[0] is not None else None), row[3]
+
+    def save_new_settings(
+        self, owner_id: str, chat_id: str, settings: NewSettings | None, expected_version: int,
+    ) -> bool:
+        # Reset keeps the version counter so older cards cannot overwrite it.
+        values = (settings.model, settings.effort, settings.sandbox) if settings else (None, None, None)
+        with self.db:
+            if expected_version == 0:
+                result = self.db.execute(
+                    "INSERT OR IGNORE INTO new_chat_settings (owner_id,chat_id,version,model,effort,sandbox) "
+                    "VALUES (?,?,1,?,?,?)", (owner_id, chat_id, *values),
+                )
+            else:
+                result = self.db.execute(
+                    "UPDATE new_chat_settings SET model=?, effort=?, sandbox=?, version=version+1 "
+                    "WHERE owner_id=? AND chat_id=? AND version=?",
+                    (*values, owner_id, chat_id, expected_version),
+                )
+            return result.rowcount == 1
+
     def save_card(self, message_id: str, owner_id: str, chat_id: str, card: CardBinding) -> None:
         now = int(time.time())
         with self.db:
@@ -192,6 +234,8 @@ class State:
             return None
         data = json.loads(row[0])
         data["targets"] = tuple(Target(**entry) for entry in data["targets"])
+        if data.get("selection") is not None:
+            data["selection"] = NewSettings(**data["selection"])
         return CardBinding(**data)
 
     def is_current_list(self, message_id: str) -> bool:

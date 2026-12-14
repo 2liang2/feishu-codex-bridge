@@ -38,6 +38,11 @@ def session_title(thread: ThreadSummary) -> str:
     return single_line(thread.title, 70) or "未命名会话"
 
 
+def list_title(thread: ThreadSummary) -> str:
+    """Match the short ID in Feishu notifications, even for truncated titles."""
+    return f"{session_title(thread)} · {thread.thread_id[-6:]}"
+
+
 def session_status(thread: ThreadSummary) -> str:
     if thread.status == "active":
         if "waitingOnApproval" in thread.active_flags:

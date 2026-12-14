@@ -17,8 +17,10 @@ from .card_ui import CardUI, LiveCard
 from .codex import CodexClient, CodexError, ThreadPage, ThreadSummary
 from .config import Settings
 from .feishu import CardAction, FeishuClient, FeishuError, Message, card_fits, markdown_fits
+from .model_ui import ModelUI
+from .models import NewSettings
 from .presentation import (
-    MAX_PAGE, permission_label, session_status, session_title, single_line as _single_line,
+    MAX_PAGE, list_title, permission_label, session_status, session_title, single_line as _single_line,
     thread_details as _thread_details,
 )
 from .questions import AnswerError, QuestionRequest, answer_instructions, text_fields
@@ -36,7 +38,8 @@ _HELP_ROWS = (
     ("/summary 序号", "用 Markdown 概括最近的对话", "/summary 2"),
     ("/side 序号 问题", "只读侧聊，单独调用模型回答，不打断原任务", "/side 2 这个方案有什么风险？"),
     ("/send 序号 消息", "空闲时续聊，运行中插话", "/send 2 先检查测试"),
-    ("/new 消息", "以完全访问权限创建会话并发送消息", "/new 帮我检查测试"),
+    ("/model", "设置新会话的模型、思考强度和权限", "/model"),
+    ("/new 消息", "按 /model 设置创建会话并发送消息", "/new 帮我检查测试"),
     ("/stop 序号", "取消待启动的续聊并停止当前轮次", "/stop 2"),
     ("/help", "查看帮助", "/help"),
 )
@@ -61,7 +64,7 @@ def render_threads(result: ThreadPage, page: int, zone: tzinfo | None) -> str:
     for number, thread in enumerate(result.threads, 1):
         project, updated = _thread_details(thread, zone)
         details = " · ".join(filter(None, (project, updated)))
-        lines.append(f"{number}. [{session_status(thread)}] {session_title(thread)} · {details}")
+        lines.append(f"{number}. [{session_status(thread)}] {list_title(thread)} · {details}")
     if not result.threads:
         lines.append("这一页没有会话。")
     if result.has_more and page < MAX_PAGE:
@@ -90,7 +93,7 @@ def render_thread_table(result: ThreadPage, page: int, zone: tzinfo | None) -> s
         project, updated = _thread_details(thread, zone)
         permission = permission_label(thread)
         rows.append((
-            str(number), session_status(thread), _markdown_cell(session_title(thread)),
+            str(number), session_status(thread), _markdown_cell(list_title(thread)),
             _markdown_cell(project), updated or "—",
             _markdown_cell(_single_line(thread.model or "—", 64)),
             _markdown_cell(_single_line(thread.reasoning_effort or "—", 24)),
@@ -141,6 +144,8 @@ class Job:
     kind: Literal["chat", "summary", "side"]
     prompt: str = ""
     expected_turn_id: str | None = None
+    new_settings: NewSettings | None = None
+    retry_target: str | None = None
 
 
 @dataclass(eq=False)
@@ -171,6 +176,7 @@ class Bridge:
         self.state = state
         self.feishu = feishu
         self.codex = codex
+        self.models = ModelUI(state, codex, settings.new_thread_cwd)
         self._jobs: set[asyncio.Task[None]] = set()
         self._updating: set[str] = set()
         self._sending: dict[str, list[_Submission]] = {}
@@ -222,17 +228,28 @@ class Bridge:
                 message.chat_id, "飞书 Codex 命令", render_help_table(), request_id=message.message_id,
             )
             return
-        if command == "/list":
-            page = _positive_int(rest.strip(), "页码", MAX_PAGE) if rest else 1
+        if command in ("/list", "/model"):
             if self.ui is None and self.settings.cards_enabled and getattr(self.feishu, "cards_pending", False):
                 if await self.feishu.retry_cards():
                     self.ui = CardUI(self.feishu, self.state, self.settings.timezone)
+            if command == "/model":
+                if rest:
+                    raise UsageError("请发送 /model 打开新会话设置。")
+                await self.models.open(message, self.ui)
+                return
+            page = _positive_int(rest.strip(), "页码", MAX_PAGE) if rest else 1
             await self._publish_list(message, page)
             return
         if command == "/new":
             if not (prompt := rest.strip()):
                 raise UsageError("新建命令用法为 /new 消息。")
-            self._start_job(Job(message, None, "新会话", "chat", prompt))
+            selected, version = self.state.new_settings(message.sender_id, message.chat_id)
+            # A redelivered request must not inherit a later permission grant.
+            target_key = f"/new@{version}"
+            retry = self.state.take_retry_target(message.message_id)
+            if retry is not None and retry != target_key:
+                raise UsageError("回执失败后新会话设置已变化，未执行任务。请核对 /model 后重新发送。")
+            self._start_job(Job(message, None, "新会话", "chat", prompt, new_settings=selected, retry_target=target_key))
             return
         if command not in {"/status", "/history", "/summary", "/side", "/send", "/stop", "/answer"}:
             raise UsageError("请输入 /help 查看可用命令。")
@@ -335,8 +352,7 @@ class Bridge:
         action = event.action
         if card.kind == "list" and not event.index:
             if action == "new":
-                form = CardBinding("form")
-                await ui.show(message, form, cards.prompt_card("新会话", form.revision, new=True))
+                await self.models.open(message, ui, new=True)
             elif action in ("prev", "next", "refresh"):
                 # An older card may still operate on its own threads, but it
                 # must never silently change numbering in a more recent list.
@@ -351,6 +367,11 @@ class Bridge:
             target = card.targets[event.index - 1]
         elif event.index:
             return
+        elif card.kind in ("model", "new_model") or (card.kind == "form" and not card.targets):
+            selected = await self.models.action(ui, message, card, event)
+            if selected is not None:
+                self._start_job(Job(message, None, "新会话", "chat", event.prompt.strip(), new_settings=selected))
+            return
         elif card.kind == "question":
             if action in {"submit_answer", "cancel_question"}:
                 question = self._get_question(message, card.revision)
@@ -362,17 +383,18 @@ class Bridge:
             if action == "cancel":
                 self.state.forget_card(message.message_id)
                 await ui.notice(message, "已取消", "没有执行任何操作。")
-            elif card.kind in ("form", "side") and action == "submit" and 0 < len(event.prompt.strip()) <= 1000:
+            elif card.kind in ("form", "side") and action == "submit":
+                if not 0 < len(event.prompt.strip()) <= 1000:
+                    raise UsageError("请填写 1000 字以内的内容。")
+                if not card.targets:
+                    raise UsageError("表单已失效，请重新打开会话列表。")
                 self.state.forget_card(message.message_id)
-                target = card.targets[0] if card.targets else None
+                target = card.targets[0]
                 if card.kind == "side":
-                    if target is None:
-                        raise UsageError("侧聊会话已失效，请重新打开会话列表。")
                     self._start_job(Job(message, target.thread_id, target.title, "side", event.prompt.strip()))
                     return
                 self._start_job(Job(
-                    message, target.thread_id if target else None, target.title if target else "新会话", "chat",
-                    event.prompt.strip(), target.turn_id if target else None,
+                    message, target.thread_id, target.title, "chat", event.prompt.strip(), target.turn_id,
                 ))
             elif card.kind == "confirm" and action == "confirm_stop":
                 self.state.forget_card(message.message_id)
@@ -690,7 +712,7 @@ class Bridge:
                 # A consumed form must never become actionable again.
                 raise CodexError("回执未确认，本次未启动。请重新操作。") from None
             elif slot is None or not slot.cancelled:
-                self.state.release_unsubmitted(job.message.message_id, job.thread_id)
+                self.state.release_unsubmitted(job.message.message_id, job.retry_target or job.thread_id)
                 LOG.warning("Receipt failed before Codex submission. Redelivery is allowed.")
             return False
         return slot is None or not slot.cancelled
@@ -702,9 +724,13 @@ class Bridge:
         try:
             if job.thread_id is None:
                 assert job.kind == "chat" and job.prompt
+                if job.new_settings and not job.message.event_id:
+                    await self.models.validate(job.new_settings)
                 if not await self._acknowledge(job, "已收到，正在创建新会话。", live):
                     return
                 options = {"on_progress": live.publish} if live else {}
+                if job.new_settings is not None:
+                    options["settings"] = job.new_settings
                 result = await self.codex.create(
                     self.settings.new_thread_cwd, job.prompt,
                     on_question=lambda req: self._offer_question(job.message, f"新会话 · {req.thread_id[-6:]}", req),

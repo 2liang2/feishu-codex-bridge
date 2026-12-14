@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from datetime import datetime, tzinfo
 from typing import Any
 
 from .codex import ThreadPage
-from .presentation import MAX_PAGE, permission_label, session_status, session_title, single_line, thread_details
+from .models import SANDBOX_LABELS, ModelOption, NewSettings
+from .presentation import MAX_PAGE, list_title, permission_label, session_status, single_line, thread_details
 from .progress import Progress
 from .questions import Question
 
@@ -135,7 +137,7 @@ def list_card(
         active = thread.status == "active"
         bound = stoppable is not None and index in stoppable
         elements.append(_block(
-            _text(f"{index}. {session_title(thread)}"),
+            _text(f"{index}. {list_title(thread)}"),
             _text(f"{session_status(thread)} · {project} · {updated or '—'}\n{details}", caption=True),
             *_thread_buttons(
                 revision, active=active, bound=bound, index=index,
@@ -228,10 +230,71 @@ def history_card(title: str, page: int, text: str, has_more: bool, revision: str
     return _card(f"会话历史 · 第 {page} 页", title, elements)
 
 
-def prompt_card(title: str, revision: str, *, new: bool = False, supplement: bool = False) -> _Element:
+def model_card(
+    models: tuple[ModelOption, ...], selected: NewSettings, revision: str, *,
+    editing_new: bool = False, resetting: bool = False, warning: str = "",
+) -> _Element:
+    current = next(item for item in models if item.model == selected.model)
+    labels = [single_line(item.name or item.model, 90) for item in models]
+    counts = Counter(labels)
+    model_options = []
+    for item, label in zip(models, labels):
+        if counts[label] > 1:
+            label = f"{single_line(label, 40)} · {single_line(item.model, 47)}"
+        model_options.append({"text": _plain(label), "value": item.model})
+    # Only the model triggers an immediate refresh. The form sends both dependent settings together.
+    model = {
+        "tag": "select_static", "name": "model", "width": "fill",
+        "placeholder": _plain("选择模型"), "initial_option": selected.model, "options": model_options,
+        "behaviors": [{"type": "callback", "value": {"action": "pick_model", "revision": revision}}],
+    }
+    effort = {
+        "tag": "select_static", "name": "effort", "width": "fill", "required": True,
+        "placeholder": _plain("选择思考强度"), "initial_option": selected.effort,
+        "options": [{"text": _plain(value.capitalize()), "value": value} for value in current.efforts],
+    }
+    sandbox = {
+        "tag": "select_static", "name": "sandbox", "width": "fill", "required": True,
+        "placeholder": _plain("选择权限"), "initial_option": selected.sandbox,
+        "options": [{"text": _plain(label), "value": value} for value, label in SANDBOX_LABELS.items()],
+    }
+    guidance = [_text("先选模型，再设置思考强度和权限。切换模型后，请等卡片刷新。")]
+    if warning:
+        guidance.insert(0, _text(warning))
+    if resetting:
+        guidance.append(_text("待恢复默认设置。模型和思考强度将跟随 Codex，权限恢复为完全访问。"))
+    guidance.append(_text("点击「保存设置」后生效。" + ("返回新建时会保留草稿。" if editing_new else ""), caption=True))
+    permissions = _block(
+        _text("只读 · 只能查看文件\n工作区可写 · 可修改项目文件", caption=True),
+        _text("完全访问 · 可修改工作区外的文件"),
+        _text("执行命令时不会请求审批，受限操作会失败。", caption=True),
+        color="orange",
+    )
+    form = {
+        "tag": "form", "name": "settings", "elements": [
+            _text("思考强度"), effort, _text("权限"), sandbox, permissions,
+            _text(f"将保存的模型 · {current.name or current.model}", caption=True),
+            _submit_button("save_model_" + revision, "保存设置"),
+        ],
+    }
+    actions = [("reset_model", "恢复默认"), ("cancel", "返回新建" if editing_new else "取消")]
+    return _card("新会话设置", "仅影响从飞书新建的会话，已有会话不受影响。", [
+        _block(*guidance, color="blue"), model, form, _buttons(revision, actions, primary=False),
+    ])
+
+
+def prompt_card(
+    title: str, revision: str, *, new: bool = False, supplement: bool = False, profile: str = "", draft: str = "",
+) -> _Element:
+    color = "blue"
     if new:
         heading, submit = "新建会话", "创建并发送"
-        hint = "新会话使用完全访问权限，Codex 不会弹出命令审批提示。"
+        profile = profile or "模型和思考强度跟随 Codex · 完全访问"
+        if profile.endswith(SANDBOX_LABELS["danger-full-access"]):
+            color = "orange"
+            hint = f"{profile}\n可修改工作区外的文件，执行命令时不会请求审批。"
+        else:
+            hint = f"{profile}\n执行命令时不会请求审批，受限操作会失败。"
     elif supplement:
         heading, submit = "向当前轮次插话", "发送插话"
         hint = "仅向当前轮次插话，若已结束或切换则不发送。"
@@ -239,7 +302,7 @@ def prompt_card(title: str, revision: str, *, new: bool = False, supplement: boo
         heading, submit = "继续对话", "发送"
         hint = "如有正在运行的轮次，消息将作为插话发送。"
     return _prompt_form(
-        title, revision, heading, submit, hint, "输入任务内容，最多 1000 个字符", color="orange" if new else "blue",
+        title, revision, heading, submit, hint, "输入任务内容，最多 1000 个字符", color=color, new=new, draft=draft,
     )
 
 
@@ -251,27 +314,30 @@ def side_card(title: str, revision: str) -> _Element:
     )
 
 
-def _submit_button(name: str, label: str) -> _Element:
+def _submit_button(name: str, label: str, *, primary: bool = True) -> _Element:
     # Form submissions carry the button name and form_value, without behaviors.
     return {
         "tag": "button", "name": name, "form_action_type": "submit",
-        "width": "fill", "type": "primary_filled", "text": _plain(label),
+        "width": "fill", "type": "primary_filled" if primary else "default", "text": _plain(label),
     }
 
 
 def _prompt_form(
-    title: str, revision: str, heading: str, submit: str, hint: str, placeholder: str, *, color: str = "blue",
+    title: str, revision: str, heading: str, submit: str, hint: str, placeholder: str, *,
+    color: str = "blue", new: bool = False, draft: str = "",
 ) -> _Element:
-    form = {
-        "tag": "form", "name": "conversation", "elements": [
-            {
-                "tag": "input", "name": "prompt", "required": True, "width": "fill",
-                "input_type": "multiline_text", "rows": 4, "max_length": 1000,
-                "placeholder": _plain(placeholder),
-            },
-            _submit_button("submit_" + revision, submit),
-        ],
+    # New chats can edit settings before writing anything. The bridge validates the actual send.
+    field = {
+        "tag": "input", "name": "prompt", "required": not new, "width": "fill",
+        "input_type": "multiline_text", "rows": 4, "max_length": 1000,
+        "placeholder": _plain(placeholder),
     }
+    fields = [field, _submit_button("submit_" + revision, submit)]
+    if new:
+        if draft:
+            field["default_value"] = draft
+        fields.append(_submit_button("edit_model_" + revision, "修改配置", primary=False))
+    form = {"tag": "form", "name": "conversation", "elements": fields}
     elements = [_block(_text(hint), color=color), form, _buttons(revision, [("cancel", "取消")])]
     return _card(heading, title, elements)
 

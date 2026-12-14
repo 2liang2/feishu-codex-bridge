@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from .async_questions import encode_reply, replied_items
 from .history import HistoryMessage, HistoryPage, HistoryTurn
+from .models import ModelCatalog, ModelOption, NewSettings
 from .progress import Progress, ProgressCallback, TurnProgress, external_progress, thread_status
 from .questions import QuestionCallback, QuestionRequest, parse_questions
 
@@ -128,6 +129,11 @@ class _Turn:
 
 
 _CONVERSATION_SOURCES = ["cli", "vscode", "appServer", "exec"]
+_SANDBOX_TYPES = {
+    "read-only": "readOnly",
+    "workspace-write": "workspaceWrite",
+    "danger-full-access": "dangerFullAccess",
+}
 _CONNECTION_REQUESTS = {"account/chatgptAuthTokens/refresh", "attestation/generate"}
 _STARTUP_TIMEOUT = 20
 _MAX_FRAME_BYTES = 16 * 1024 * 1024
@@ -231,6 +237,35 @@ def _label(value: Any) -> str | None:
     if isinstance(value, str):
         return value.strip() or None
     return None
+
+
+def _model_option(item: dict[str, Any]) -> ModelOption | None:
+    model = _label(item.get("model"))
+    default = _label(item.get("defaultReasoningEffort"))
+    supported = item.get("supportedReasoningEfforts")
+    if not model or not default or item.get("hidden", False) is not False or not isinstance(supported, list):
+        return None
+    efforts = tuple(dict.fromkeys(
+        effort for entry in supported if (effort := _label(_mapping(entry).get("reasoningEffort")))
+    ))
+    if default not in efforts:
+        return None
+    return ModelOption(model, _label(item.get("displayName")) or model, efforts, default)
+
+
+def _matches_new_settings(started: dict[str, Any], settings: NewSettings, cwd: Path) -> bool:
+    sandbox = _mapping(started.get("sandbox"))
+    if settings.sandbox == "workspace-write":
+        actual = _label(started.get("cwd"))
+        if not actual or Path(actual) != cwd.resolve() or sandbox.get("writableRoots", []) != []:
+            return False
+    return (
+        started.get("model") == settings.model
+        and started.get("reasoningEffort") == settings.effort
+        and started.get("approvalPolicy") == "never"
+        and sandbox.get("type") == _SANDBOX_TYPES[settings.sandbox]
+        and (settings.sandbox == "danger-full-access" or sandbox.get("networkAccess", False) is False)
+    )
 
 
 def _permission_mode(settings: dict[str, Any]) -> str | None:
@@ -1061,9 +1096,52 @@ class CodexClient:
         finally:
             await self._unsubscribe(thread_id)
 
+    async def model_catalog(self, cwd: Path) -> ModelCatalog:
+        """Resolve picker choices and existing /new defaults for this project."""
+        config = (await self._request("config/read", {"cwd": str(cwd), "includeLayers": False})).get("config")
+        if not isinstance(config, dict) or any(
+            config.get(key) is not None and not _label(config[key])
+            for key in ("model", "model_provider", "model_reasoning_effort")
+        ):
+            raise CodexError("无法读取 Codex 的默认模型配置，请检查项目设置。")
+
+        params: dict[str, Any] = {"includeHidden": False, "limit": 100}
+        if provider := _label(config.get("model_provider")):
+            params["modelProvider"] = provider
+        options: dict[str, ModelOption] = {}
+        default_model = _label(config.get("model"))
+        cursors: set[str] = set()
+        while True:
+            page = await self._request("model/list", params)
+            records = page.get("data")
+            if not isinstance(records, list):
+                raise CodexError("Codex 模型列表格式异常，请稍后重试。")
+            for record in records:
+                option = _model_option(_mapping(record))
+                if option is not None:
+                    options.setdefault(option.model, option)
+                    if default_model is None and record.get("isDefault") is True:
+                        default_model = option.model
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                break
+            if not _label(cursor) or cursor in cursors:
+                raise CodexError("Codex 模型列表分页异常，请稍后重试。")
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+
+        if default_model is None or default_model not in options:
+            raise CodexError("当前提供方没有可用的默认模型，请检查 Codex 的模型配置。")
+        default = options[default_model]
+        effort = _label(config.get("model_reasoning_effort")) or default.default_effort
+        if effort not in default.efforts:
+            raise CodexError("默认模型不支持当前配置的思考强度，请检查 Codex 设置。")
+        defaults = NewSettings(default.model, effort, "danger-full-access")
+        return ModelCatalog(tuple(options.values()), defaults)
+
     async def create(
         self, cwd: Path, prompt: str, *, on_progress: ProgressCallback | None = None,
-        on_question: QuestionCallback | None = None,
+        on_question: QuestionCallback | None = None, settings: NewSettings | None = None,
     ) -> str:
         params: dict[str, Any] = {
             "cwd": str(cwd),
@@ -1071,14 +1149,24 @@ class CodexClient:
             "sandbox": "danger-full-access",
             "approvalPolicy": "never",
         }
+        if settings is not None:
+            if not _label(settings.model) or not _label(settings.effort) or settings.sandbox not in _SANDBOX_TYPES:
+                raise CodexError("新建会话设置无效，请重新打开 /model。")
+            params["model"] = settings.model
+            params["sandbox"] = settings.sandbox
+            params["config"] = {"model_reasoning_effort": settings.effort}
         if on_question:
-            params["config"] = {"features.default_mode_request_user_input": True}
+            params.setdefault("config", {})["features.default_mode_request_user_input"] = True
         started = await self._request("thread/start", params)
-        thread = started.get("thread") or {}
+        thread = _mapping(started.get("thread"))
         thread_id = thread.get("id")
-        if not isinstance(thread_id, str) or not thread_id.strip() or thread.get("ephemeral") is not False:
+        if not isinstance(thread_id, str) or not thread_id.strip():
             raise CodexError("Codex 未能创建新的持久会话。")
         try:
+            if thread.get("ephemeral") is not False:
+                raise CodexError("Codex 未能创建新的持久会话。")
+            if settings is not None and not _matches_new_settings(started, settings, cwd):
+                raise CodexError("Codex 实际创建的会话与 /model 设置不符，未发送任务。")
             return await self._run_turn(thread_id, prompt, on_progress=on_progress, on_question=on_question)
         finally:
             await self._unsubscribe(thread_id)

@@ -36,6 +36,78 @@ _CARD = {
 
 
 class MessageTests(unittest.TestCase):
+    def assert_card_control(self, control, expected):
+        raw = {
+            "header": {"event_type": "card.action.trigger", "event_id": "event-1"},
+            "event": {
+                "host": "im_message", "operator": {"open_id": "ou_sample"},
+                "context": {"open_message_id": "om_card", "open_chat_id": "oc_sample"},
+                "action": control,
+            },
+        }
+        flat = {k: v for k, v in _CARD.items() if not k.startswith("action_")}
+        for key, value in control.items():
+            if key in ("value", "form_value"):
+                value = json.dumps(value)
+            flat["action_" + key if key in ("tag", "name", "value") else key] = value
+        for shape, payload in (("raw", raw), ("cli", flat)):
+            with self.subTest(shape=shape):
+                self.assertEqual(_parse_card_action(json.dumps(payload).encode()), expected)
+
+    def test_model_picker_requires_named_dropdown_and_reads_standalone_option(self):
+        value = {"action": "pick_model", "revision": "1704feed"}
+        picker = {"tag": "select_static", "name": "model", "value": value, "option": "demo/model-1.0"}
+        for model in ("demo/model-1.0", "x" * 256):
+            self.assert_card_control({**picker, "option": model}, CardAction(
+                "event-1", "om_card", "oc_sample", "ou_sample", "pick_model", "1704feed", fields={"model": model},
+            ))
+        for invalid in ("", "  ", "m\n", "\x00", "\ud800", "x" * 257, None, 2, ["model"]):
+            with self.subTest(option=invalid):
+                self.assert_card_control({**picker, "option": invalid}, None)
+        for change in (
+            {"tag": "button"}, {"tag": "multi_select_static"}, {"name": "sandbox"},
+            {"form_value": {"model": "unexpected"}}, {"value": {**value, "index": 1}},
+            {"value": {**value, "action": "reset_model"}}, {"value": {**value, "revision": ""}},
+        ):
+            with self.subTest(change=change):
+                self.assert_card_control({**picker, **change}, None)
+
+    def test_save_model_form_requires_exactly_two_short_nonempty_selections(self):
+        button = {"tag": "button", "name": "save_model_1704feed", "value": {}}
+        fields = {"effort": "high", "sandbox": "workspace-write"}
+        self.assert_card_control({**button, "form_value": fields}, CardAction(
+            "event-1", "om_card", "oc_sample", "ou_sample", "save_model", "1704feed", fields=fields,
+        ))
+        for form in (
+            {}, {"sandbox": "workspace-write"}, {"effort": "high"}, {**fields, "model": "injected"},
+            {**fields, "sandbox": None}, {**fields, "effort": ["high"]}, {**fields, "sandbox": " "},
+            {**fields, "effort": ""}, {**fields, "sandbox": "x" * 65}, {**fields, "effort": "a\x00"},
+        ):
+            with self.subTest(form=form):
+                self.assert_card_control({**button, "form_value": form}, None)
+
+    def test_model_edit_and_task_submit_allow_optional_prompt_but_reject_extra_fields(self):
+        for action in ("edit_model", "submit"):
+            button = {"tag": "button", "name": f"{action}_1704feed"}
+            for prompt in (None, "", " ", "  写代码\n跑测试  ", "中" * 1000):
+                control = button if prompt is None else {**button, "value": {}, "form_value": {"prompt": prompt}}
+                self.assert_card_control(control, CardAction(
+                    "event-1", "om_card", "oc_sample", "ou_sample", action, "1704feed", prompt=prompt or "",
+                ))
+            for form in ({"prompt": None}, {"prompt": "x" * 1001}, {"prompt": "\ud800"}, {"sandbox": "full"}):
+                self.assert_card_control({**button, "form_value": form}, None)
+
+    def test_buttons_cannot_forge_model_selection_or_form_submit(self):
+        reset = {"action": "reset_model", "revision": "1704feed"}
+        self.assert_card_control({"tag": "button", "value": reset}, CardAction(
+            "event-1", "om_card", "oc_sample", "ou_sample", "reset_model", "1704feed",
+        ))
+        for action in ("pick_model", "save_model", "edit_model", "submit", "submit_answer"):
+            with self.subTest(action=action):
+                self.assert_card_control({"tag": "button", "value": {**reset, "action": action}}, None)
+        self.assert_card_control({"tag": "button", "name": "edit_model_1704feed", "value": reset}, None)
+        self.assert_card_control({"tag": "button", "option": "fake-model", "value": reset}, None)
+
     def test_card_button_and_form_submission(self):
         expected = CardAction("event-1", "om_card", "oc_sample", "ou_sample", "status", "3def5a231704feed", 2)
         self.assertEqual(_parse_card_action(json.dumps(_CARD).encode()), expected)
@@ -115,9 +187,7 @@ class MessageTests(unittest.TestCase):
             {"action_value": "invalid"}, {"action_value": {"action": "new"}},
             {"action_value": {**value, "index": True}}, {"action_value": {**value, "index": -1}},
             {"action_value": {**value, "revision": "/.."}}, {"action_value": {**value, "action": "submit"}},
-            {"action_name": "submit_1704feed", "form_value": {"prompt": " "}},
-            {"action_name": "submit_1704feed", "form_value": {"prompt": "a" * 1001}},
-            {"action_name": "submit_1704feed", "form_value": {"prompt": "\ud800"}},
+            {"action_name": "submit_1704feed", "form_value": {"prompt": "混合回调"}},
         ):
             with self.subTest(fields=fields):
                 self.assertIsNone(_parse_card_action(json.dumps({**_CARD, **fields}).encode()))

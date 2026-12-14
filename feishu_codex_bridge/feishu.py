@@ -24,6 +24,7 @@ _ID_SUFFIX = re.compile(r"[A-Za-z0-9_-]+")
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _ACTION = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _REVISION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_FORM_BUTTON = re.compile(r"(submit|answer|edit_model|save_model)_(.*)")
 _ANSWER_FIELD = re.compile(r"(?:choice|text)_(?:0|[1-9][0-9]*)")
 _STATUS_NAME = re.compile(r"[A-Za-z0-9_ -]{1,60}")
 _LOG = logging.getLogger(__name__)
@@ -209,13 +210,33 @@ def _valid_form_text(value: Any) -> bool:
     )
 
 
+def _valid_selection(value: Any, limit: int) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and bool(value.strip())
+
+
+def _answer_fields(form: dict[str, Any]) -> dict[str, str] | None:
+    fields = {}
+    for key, answer in form.items():
+        if not _ANSWER_FIELD.fullmatch(key):
+            return None
+        if answer is None or answer == "":
+            continue
+        if not _valid_form_text(answer):
+            return None
+        if key.startswith("choice_") and not re.fullmatch(r"0|[1-9][0-9]*", answer):
+            return None
+        fields[key] = answer
+    return fields
+
+
 def _parse_card_action(line: bytes) -> CardAction | None:
     payload = _json_object(line)
     if payload.get("type") == _CARD_KEY:
-        if payload.get("host") != "im_message" or payload.get("action_tag") != "button":
+        if payload.get("host") != "im_message":
             return None
         event_id, message_id = payload.get("event_id"), payload.get("message_id")
         chat_id, operator_id = payload.get("chat_id"), payload.get("operator_id")
+        tag, option = payload.get("action_tag"), payload.get("option")
         name = payload.get("action_name")
         value = _action_fields(payload.get("action_value"))
         form = _action_fields(payload.get("form_value"))
@@ -226,10 +247,11 @@ def _parse_card_action(line: bytes) -> CardAction | None:
         control, context, operator = event.get("action"), event.get("context"), event.get("operator")
         if not isinstance(control, dict) or not isinstance(context, dict) or not isinstance(operator, dict):
             return None
-        if event.get("host") != "im_message" or control.get("tag") != "button":
+        if event.get("host") != "im_message":
             return None
         event_id, message_id = header.get("event_id"), context.get("open_message_id")
         chat_id, operator_id = context.get("open_chat_id"), operator.get("open_id")
+        tag, option = control.get("tag"), control.get("option")
         name = control.get("name")
         value = _action_fields(control.get("value"))
         form = _action_fields(control.get("form_value"))
@@ -240,29 +262,40 @@ def _parse_card_action(line: bytes) -> CardAction | None:
     ):
         return None
 
-    # Card 2.0 form submission buttons encode the revision in their name.
+    index = 0
     prompt = ""
     fields: dict[str, str] = {}
-    if isinstance(name, str) and name.startswith("answer_"):
-        action, revision, index = "submit_answer", name.removeprefix("answer_"), 0
-        for key, answer in form.items():
-            if not _ANSWER_FIELD.fullmatch(key):
-                return None
-            if answer is None or answer == "":
-                continue
-            if not _valid_form_text(answer):
-                return None
-            if key.startswith("choice_") and not re.fullmatch(r"0|[1-9][0-9]*", answer):
-                return None
-            fields[key] = answer
-    elif isinstance(name, str) and name.startswith("submit_"):
-        action, revision, index = "submit", name.removeprefix("submit_"), 0
-        prompt = form.get("prompt")
-        if not _valid_form_text(prompt) or not prompt.strip():
+    if tag == "select_static":
+        if (name != "model" or form or value.keys() != {"action", "revision"}
+                or value["action"] != "pick_model" or not _valid_selection(option, 256)):
             return None
+        action, revision = "pick_model", value["revision"]
+        fields = {"model": option}
+    elif tag != "button" or option not in (None, ""):
+        return None
+    elif isinstance(name, str) and (button := _FORM_BUTTON.fullmatch(name)):
+        # Card 2.0 form buttons encode their action and revision in the name alone.
+        if value:
+            return None
+        action, revision = button.groups()
+        if action == "answer":
+            action = "submit_answer"
+            answers = _answer_fields(form)
+            if answers is None:
+                return None
+            fields = answers
+        elif action == "save_model":
+            if form.keys() != {"effort", "sandbox"} or not all(_valid_selection(v, 64) for v in form.values()):
+                return None
+            fields = form
+        else:
+            # Only the stored card binding distinguishes a new task from a continuation.
+            prompt = form.get("prompt", "")
+            if form.keys() - {"prompt"} or not _valid_form_text(prompt):
+                return None
     else:
         action, revision, index = value.get("action"), value.get("revision"), value.get("index", 0)
-        if form or action in ("submit", "submit_answer"):
+        if form or action in ("submit", "submit_answer", "edit_model", "save_model", "pick_model"):
             return None
     if not (
         isinstance(action, str) and _ACTION.fullmatch(action)

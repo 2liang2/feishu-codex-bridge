@@ -8,9 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from feishu_codex_bridge.codex import CodexClient, CodexError
+from feishu_codex_bridge.models import ModelCatalog, ModelOption, NewSettings
 from feishu_codex_bridge.progress import Progress
 
 try:
@@ -178,12 +179,23 @@ for line in sys.stdin:
             result = {"thread": {"id": "temporary", "ephemeral": True}}
         else:
             assert new_thread is None
-            assert params == {
+            expected = {
                 "cwd": os.environ["TEST_NEW_CWD"], "ephemeral": False,
                 "sandbox": "danger-full-access", "approvalPolicy": "never",
             }
             new_thread = "created-thread"
             result = {"thread": {"id": new_thread, "ephemeral": False}}
+            if os.environ.get("TEST_NEW_SETTINGS"):
+                expected.update({
+                    "model": "custom", "sandbox": "workspace-write",
+                    "config": {"model_reasoning_effort": "ultra", "features.default_mode_request_user_input": True},
+                })
+                result.update({
+                    "cwd": os.path.abspath(params["cwd"]),
+                    "model": "custom", "reasoningEffort": "ultra", "approvalPolicy": "never",
+                    "sandbox": {"type": "workspaceWrite", "networkAccess": False, "writableRoots": []},
+                })
+            assert params == expected
     elif method == "thread/unsubscribe":
         assert params["threadId"] in ("temporary", "side-branch", resumed, new_thread)
         if os.environ.get("TEST_EXPECT_INTERRUPT"):
@@ -718,6 +730,119 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
                     client._unsubscribe.assert_awaited_once_with("branch")
                 else:
                     client._unsubscribe.assert_not_called()
+
+    async def test_model_catalog_respects_project_provider_defaults_and_pagination(self):
+        client = self.client()
+        model = {
+            "model": "base", "displayName": "Base", "isDefault": True, "defaultReasoningEffort": "high",
+            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+        }
+        custom = {
+            **model, "id": "not-the-model", "model": "custom", "displayName": "Custom", "isDefault": False,
+            "supportedReasoningEfforts": [{"reasoningEffort": v} for v in ("high", "ultra", "high")],
+        }
+        client._request = AsyncMock(side_effect=[
+            {"config": {"model_provider": "provider", "model": "custom", "model_reasoning_effort": "ultra"}},
+            {"data": [model, {**model, "model": "hidden", "hidden": True}], "nextCursor": "more"},
+            {"data": [model, custom, None, {**model, "model": "bad", "supportedReasoningEfforts": []}]},
+        ])
+        catalog = await client.model_catalog(Path("/work/project"))
+        self.assertEqual(catalog, ModelCatalog((
+            ModelOption("base", "Base", ("high",), "high"),
+            ModelOption("custom", "Custom", ("high", "ultra"), "high"),
+        ), NewSettings("custom", "ultra", "danger-full-access")))
+        params = {"modelProvider": "provider", "includeHidden": False, "limit": 100}
+        self.assertEqual(client._request.await_args_list, [
+            call("config/read", {"cwd": "/work/project", "includeLayers": False}),
+            call("model/list", params), call("model/list", {**params, "cursor": "more"}),
+        ])
+
+    async def test_model_catalog_uses_provider_defaults_without_project_overrides(self):
+        client = self.client()
+        model = {
+            "model": "base", "isDefault": True, "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
+        }
+        client._request = AsyncMock(side_effect=[
+            {"config": {"model": None}}, {"data": [{**model, "model": "first", "isDefault": False}, model]},
+        ])
+        catalog = await client.model_catalog(Path("."))
+        self.assertEqual(catalog.defaults, NewSettings("base", "medium", "danger-full-access"))
+        self.assertNotIn("modelProvider", client._request.await_args.args[1])
+
+    async def test_model_catalog_refuses_unavailable_or_ambiguous_settings(self):
+        model = {
+            "model": "base", "isDefault": True, "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
+        }
+        for responses in [
+            [{}], [{"config": {"model_provider": []}}],
+            [{"config": {}}, {"data": None}],
+            [{"config": {}}, {"data": [{**model, "hidden": True}]}],
+            [{"config": {}}, {"data": [{**model, "isDefault": False}]}],
+            [{"config": {"model": "missing"}}, {"data": [model]}],
+            [{"config": {"model_reasoning_effort": "unsupported"}}, {"data": [model]}],
+            [{"config": {}}, {"data": [model], "nextCursor": "same"}, {"data": [], "nextCursor": "same"}],
+        ]:
+            with self.subTest(responses=responses):
+                client = self.client()
+                client._request = AsyncMock(side_effect=responses)
+                with self.assertRaises(CodexError):
+                    await client.model_catalog(Path("."))
+
+    async def test_create_keeps_interactive_questions_with_selected_model_and_effort(self):
+        async with self.client(TEST_NEW_CWD=".", TEST_NEW_SETTINGS="1", TEST_EXPECT_UNSUBSCRIBE="1") as client:
+            result = await client.create(
+                Path("."), "在新会话开始", on_question=self.fail, settings=NewSettings("custom", "ultra", "workspace-write"),
+            )
+            self.assertEqual(result, "新会话的答案")
+            await client.list_threads(1, 1)
+
+    async def test_create_checks_selected_settings_before_sending_and_releases_on_mismatch(self):
+        started = {
+            "thread": {"id": "new", "ephemeral": False},
+            "model": "base", "reasoningEffort": "low", "approvalPolicy": "never",
+            "sandbox": {"type": "readOnly", "networkAccess": False},
+        }
+        for overrides in [
+            {"model": "other"}, {"reasoningEffort": None}, {"approvalPolicy": "on-request"},
+            {"sandbox": {"type": "dangerFullAccess"}}, {"sandbox": None},
+            {"sandbox": {"type": "readOnly", "networkAccess": True}},
+            {"thread": {"id": "new", "ephemeral": True}},
+        ]:
+            with self.subTest(overrides=overrides):
+                client = self.client()
+                client._request = AsyncMock(return_value={**started, **overrides})
+                client._run_turn = AsyncMock()
+                client._unsubscribe = AsyncMock()
+                with self.assertRaises(CodexError):
+                    await client.create(Path("."), "任务", settings=NewSettings("base", "low", "read-only"))
+                client._run_turn.assert_not_called()
+                client._unsubscribe.assert_awaited_once_with("new")
+
+    async def test_workspace_mode_does_not_accept_extra_access_or_fall_back_to_full_access(self):
+        client = self.client()
+        client._request = AsyncMock()
+        client._unsubscribe = AsyncMock()
+        client._run_turn = AsyncMock()
+        with self.assertRaises(CodexError):
+            await client.create(Path("."), "任务", settings=NewSettings("base", "low", "unknown"))
+        client._request.assert_not_called()
+        cases = (
+            (str(Path.cwd()), {"networkAccess": True}), (str(Path.cwd()), {"writableRoots": ["/outside"]}),
+            ("/outside", {}), (None, {}),
+        )
+        for cwd, extra in cases:
+            client._request.return_value = {
+                "cwd": cwd,
+                "thread": {"id": "new", "ephemeral": False},
+                "model": "base", "reasoningEffort": "low", "approvalPolicy": "never",
+                "sandbox": {"type": "workspaceWrite", **extra},
+            }
+            with self.assertRaises(CodexError):
+                await client.create(Path("."), "任务", settings=NewSettings("base", "low", "workspace-write"))
+        client._run_turn.assert_not_called()
+        self.assertEqual(client._unsubscribe.await_count, len(cases))
 
     async def test_create_starts_first_turn_in_new_full_access_thread(self):
         with tempfile.TemporaryDirectory(prefix="Codex project ") as directory:
